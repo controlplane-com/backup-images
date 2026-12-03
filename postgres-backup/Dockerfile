@@ -2,6 +2,8 @@
 # server image through the publish workflow's build_args input, e.g.
 #   17.x.y: PG_IMAGE_TAG=17.12-trixie
 #   19.x.y: PG_IMAGE_TAG=19.0-trixie
+# variants.json lists the base tag per major for the PR test workflow; keep its
+# pg18 entry equal to the default below.
 ARG PG_IMAGE_TAG=18.7-trixie
 FROM postgres:${PG_IMAGE_TAG}
 
@@ -12,6 +14,7 @@ RUN apt-get update \
     ca-certificates \
     curl \
     gnupg \
+    python3-awscrt \
  && curl -fsSL https://packages.cloud.google.com/apt/doc/apt-key.gpg \
     | gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg \
  && echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] https://packages.cloud.google.com/apt cloud-sdk main" \
@@ -22,7 +25,14 @@ RUN apt-get update \
  # gosu is only used by the upstream server entrypoint, which this image replaces
  && rm -f /usr/local/bin/gosu
 
+COPY lib/pgbackup /usr/local/lib/pgbackup/pgbackup
 COPY backup.sh /usr/local/bin/backup.sh
-RUN chmod +x /usr/local/bin/backup.sh
+# backup-verify: stream filter; backup-finalize: stored-object check + manifest;
+# backup-cleanup: retention entrypoint (the cleanup cron sets it as `command`)
+COPY bin/backup-verify bin/backup-finalize bin/backup-cleanup /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/backup.sh /usr/local/bin/backup-verify \
+      /usr/local/bin/backup-finalize /usr/local/bin/backup-cleanup \
+ && chmod -R a+rX /usr/local/lib/pgbackup \
+ && python3 -c 'from awscrt import checksums; checksums.crc64nvme(b"x")'
 
 ENTRYPOINT ["/usr/local/bin/backup.sh"]
