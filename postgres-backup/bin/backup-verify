@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Pass-through verifier for the backup stream.
+
+    pg_dumpall | gzip -c | backup-verify --out DIGEST | <upload>
+
+Copies stdin to stdout unchanged. In the same pass it computes size, sha256, md5
+and CRC64NVME of the bytes, feeds them to a `gzip -t` child, and inflates a copy to
+check that the SQL ends with pg_dumpall's end-of-dump marker. At EOF it writes the
+digest as JSON to DIGEST and exits non-zero if `gzip -t` failed or the marker is
+missing, so `set -o pipefail` in the caller sees one exit status for every check.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+for _p in ("/usr/local/lib/pgbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "pgbackup")):
+        sys.path.insert(0, _p)
+        break
+
+from pgbackup.verify import StreamVerifier  # noqa: E402
+
+CHUNK = 1 << 20
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True, help="where to write the digest JSON")
+    args = parser.parse_args()
+
+    verifier = StreamVerifier()
+    gz = subprocess.Popen(["gzip", "-t"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+    gz_fed = True
+    src = sys.stdin.buffer
+    dst = sys.stdout.buffer
+
+    try:
+        while True:
+            chunk = src.read(CHUNK)
+            if not chunk:
+                break
+            dst.write(chunk)
+            verifier.feed(chunk)
+            if gz_fed:
+                try:
+                    gz.stdin.write(chunk)
+                except BrokenPipeError:
+                    gz_fed = False  # gzip -t already gave up: the stream is bad
+        dst.flush()
+    except BrokenPipeError:
+        print("VERIFY FAILED: upload: the uploader stopped reading the stream", file=sys.stderr)
+        gz.kill()
+        return 1
+    finally:
+        try:
+            dst.close()  # EOF for the uploader before waiting on gzip -t
+        except BrokenPipeError:
+            pass
+
+    try:
+        gz.stdin.close()
+    except BrokenPipeError:
+        gz_fed = False
+    gz_exit = gz.wait()
+
+    digest = verifier.finish()
+    digest["gzipExit"] = gz_exit
+    digest["gzipTest"] = "ok" if gz_exit == 0 and gz_fed else "failed"
+    with open(args.out, "w") as fh:
+        json.dump(digest, fh)
+
+    failed = False
+    if digest["gzipTest"] != "ok":
+        print("VERIFY FAILED: gzip-test: gzip -t exited %d" % gz_exit, file=sys.stderr)
+        failed = True
+    if not digest["endMarker"]:
+        detail = digest["inflateError"] or (
+            "gzip stream incomplete" if not digest["inflateComplete"]
+            else "dump does not end with 'PostgreSQL database cluster dump complete'"
+        )
+        print("VERIFY FAILED: end-marker: %s" % detail, file=sys.stderr)
+        failed = True
+    print("Stream: %d bytes gzip, %d bytes SQL, sha256 %s"
+          % (digest["size"], digest["plainSize"], digest["sha256"]), file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

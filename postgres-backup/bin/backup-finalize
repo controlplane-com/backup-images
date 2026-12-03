@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Second half of a verified backup: check the STORED object, then write the manifest.
+
+Reads the digest backup-verify wrote, reads the uploaded object's metadata (never
+the object itself), compares them per provider, and only when everything matches
+uploads <dump>.manifest.json next to the dump. Any failure exits non-zero and
+writes no manifest.
+"""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+for _p in ("/usr/local/lib/pgbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "pgbackup")):
+        sys.path.insert(0, _p)
+        break
+
+from pgbackup.store import Store, StoreError  # noqa: E402
+from pgbackup.verify import build_manifest, compare_stored  # noqa: E402
+
+
+def fail(step, detail):
+    print("VERIFY FAILED: %s: %s" % (step, detail), file=sys.stderr)
+    return 1
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--digest", required=True)
+    parser.add_argument("--key", required=True, help="object key of the dump")
+    parser.add_argument("--timestamp", required=True, help="dump start, ISO-8601 UTC")
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--pg-dumpall-exit", type=int, required=True)
+    args = parser.parse_args()
+
+    with open(args.digest) as fh:
+        digest = json.load(fh)
+    if args.pg_dumpall_exit != 0:
+        return fail("pg_dumpall", "exited %d" % args.pg_dumpall_exit)
+    if digest.get("gzipTest") != "ok":
+        return fail("gzip-test", "gzip -t did not pass")
+    if not digest.get("endMarker"):
+        return fail("end-marker", "missing")
+
+    try:
+        store = Store.from_env()
+    except StoreError as exc:
+        return fail("config", str(exc))
+
+    stored, last_error = None, None
+    for attempt in range(3):
+        try:
+            stored = store.head(args.key)
+            break
+        except StoreError as exc:
+            last_error = exc
+            time.sleep(2 * (attempt + 1))
+    if stored is None:
+        return fail("stored-object", "cannot read metadata of %s: %s" % (store.url(args.key), last_error))
+
+    failures = compare_stored(store.provider, digest, stored)
+    if failures:
+        return fail("stored-object", "; ".join(failures))
+
+    manifest = build_manifest(
+        dump=os.path.basename(args.key),
+        timestamp=args.timestamp,
+        finished_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        source=args.source,
+        provider=store.provider,
+        digest=digest,
+        stored=stored,
+        pg_dumpall_exit=args.pg_dumpall_exit,
+        image=os.environ.get("CPLN_IMAGE") or None,
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+        json.dump(manifest, fh, indent=1, sort_keys=True)
+        path = fh.name
+    manifest_key = args.key + ".manifest.json"
+    try:
+        store.put_file(path, manifest_key)
+    except StoreError as exc:
+        return fail("manifest", str(exc))
+    finally:
+        os.unlink(path)
+
+    print("Verified: size %d, sha256 %s, stored %s %s"
+          % (digest["size"], digest["sha256"], stored.get("checksumAlgorithm") or "size-only",
+             stored.get("checksum") or stored.get("etag") or ""))
+    print("Manifest written to %s" % store.url(manifest_key))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
