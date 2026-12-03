@@ -1,0 +1,185 @@
+name: PR Test Image
+
+# Builds every image a pull request changes and pushes it under a pr-<n> tag
+# (never a release tag: publish.yml stays the only source of those), then tests it.
+# postgres-backup builds one variant per Postgres major (postgres-backup/variants.json)
+# and runs its unit and integration tests.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - "*/**"
+      - ".github/workflows/pr-test-image.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: pr-image-${{ github.event.number }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY_PREFIX: ghcr.io/controlplane-com/backup-images
+
+jobs:
+  fork-notice:
+    if: github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "::notice::Pull request from a fork; images are not built (no packages:write)."
+
+  changes:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      postgres: ${{ steps.matrix.outputs.postgres }}
+      postgres_variants: ${{ steps.matrix.outputs.postgres_variants }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: List changed images
+        id: matrix
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.number }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
+          dirs="$(printf '%s\n' "${changed}" | awk -F/ 'NF > 1 && $1 !~ /^\./ {print $1}' | sort -u)"
+          # the workflow carries the postgres-backup integration test
+          if printf '%s\n' "${changed}" | grep -qx '.github/workflows/pr-test-image.yml'; then
+            dirs="$(printf '%s\npostgres-backup\n' "${dirs}" | sed '/^$/d' | sort -u)"
+          fi
+          include='[]'
+          for d in ${dirs}; do
+            [ -f "${d}/Dockerfile" ] || continue
+            if [ -f "${d}/variants.json" ]; then
+              include="$(jq -c --arg d "${d}" --arg pr "${PR}" --argjson v "$(cat "${d}/variants.json")" \
+                '. + [$v | to_entries[] | {image: $d, variant: .key, build_args: ("PG_IMAGE_TAG=" + .value),
+                       pg_tag: .value, tag: ("pr-" + $pr + "-" + .key)}]' <<<"${include}")"
+            else
+              include="$(jq -c --arg d "${d}" --arg pr "${PR}" \
+                '. + [{image: $d, variant: "", build_args: "", pg_tag: "", tag: ("pr-" + $pr)}]' <<<"${include}")"
+            fi
+          done
+          echo "matrix={\"include\":${include}}" >> "${GITHUB_OUTPUT}"
+          if printf '%s\n' "${dirs}" | grep -qx postgres-backup; then
+            echo "postgres=true" >> "${GITHUB_OUTPUT}"
+            echo "postgres_variants=$(jq -c --arg pr "${PR}" \
+              '[to_entries[] | {variant: .key, pg_tag: .value, tag: ("pr-" + $pr + "-" + .key)}]' \
+              postgres-backup/variants.json)" >> "${GITHUB_OUTPUT}"
+          else
+            echo "postgres=false" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "Images to build: ${include}"
+
+      - name: Dockerfile default matches variants.json pg18
+        if: steps.matrix.outputs.postgres == 'true'
+        run: |
+          set -euo pipefail
+          default="$(sed -n 's/^ARG PG_IMAGE_TAG=//p' postgres-backup/Dockerfile)"
+          want="$(jq -r .pg18 postgres-backup/variants.json)"
+          echo "Dockerfile default ${default}, variants.json pg18 ${want}"
+          [ "${default}" = "${want}" ]
+
+  unit:
+    needs: changes
+    if: needs.changes.outputs.postgres == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax and shellcheck
+        run: |
+          bash -n postgres-backup/backup.sh postgres-backup/tests/integration/run.sh
+          shellcheck postgres-backup/backup.sh postgres-backup/tests/integration/run.sh postgres-backup/tests/integration/fake-pg_dumpall
+      - name: Unit tests (runner python)
+        working-directory: postgres-backup
+        run: python3 -m unittest discover -s tests -v
+
+  build:
+    needs: changes
+    if: needs.changes.outputs.matrix != '{"include":[]}'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    name: build ${{ matrix.image }}:${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.image }}
+          build-args: ${{ matrix.build_args }}
+          push: true
+          tags: ${{ env.REGISTRY_PREFIX }}/${{ matrix.image }}:${{ matrix.tag }}
+          platforms: linux/amd64
+
+      - name: Smoke test
+        if: matrix.image == 'postgres-backup'
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/${{ matrix.image }}:${{ matrix.tag }}
+          PG_TAG: ${{ matrix.pg_tag }}
+        run: |
+          set -euo pipefail
+          docker pull -q "${IMAGE}"
+          run() { docker run --rm --entrypoint "$1" "${IMAGE}" "${@:2}"; }
+          want_major="${PG_TAG%%.*}"
+          got="$(run pg_dumpall --version)"
+          echo "${got}"
+          [ "$(echo "${got}" | awk '{print $3}' | cut -d. -f1)" = "${want_major}" ]
+          run aws --version
+          run python3 -c 'import awscrt; from awscrt import checksums; print("awscrt", awscrt.__version__ if hasattr(awscrt, "__version__") else "?", checksums.crc64nvme(b"123456789") == 0xae8b14860a799888)' | tee /dev/stderr | grep -q 'True$'
+          run gcloud storage objects describe --help > /dev/null
+          run gsutil version
+          for b in backup.sh backup-verify backup-finalize backup-cleanup; do
+            run test -x "/usr/local/bin/${b}"
+          done
+          # unit tests inside the image (python + awscrt as shipped)
+          docker run --rm -v "${PWD}/postgres-backup:/src:ro" -w /src --entrypoint python3 "${IMAGE}" \
+            -m unittest discover -s tests -v 2>&1 | tee unit.log
+          if grep -q 'skipped' unit.log; then echo "::error::a unit test was skipped in the image"; exit 1; fi
+
+  integration:
+    needs: [changes, build]
+    if: needs.changes.outputs.postgres == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.postgres_variants) }}
+    name: integration postgres-backup:${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Integration test (Postgres + Silo)
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/postgres-backup:${{ matrix.tag }}
+          PG_TAG: ${{ matrix.pg_tag }}
+        run: |
+          docker pull -q "${IMAGE}"
+          bash postgres-backup/tests/integration/run.sh "${IMAGE}" "${PG_TAG}"

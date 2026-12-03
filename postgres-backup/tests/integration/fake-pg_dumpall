@@ -1,0 +1,7 @@
+#!/bin/bash
+# Simulates pg_dumpall dying mid-dump while reporting success: emits the first
+# 2 MB of a real dump and exits 0, so only the end-of-dump marker check can
+# tell the stream is incomplete.
+real=(/usr/lib/postgresql/*/bin/pg_dumpall)
+"${real[0]}" "$@" | head -c 2000000
+exit 0
