@@ -80,6 +80,21 @@ Cloud credentials must be available at runtime — either via workload identity 
 | `MINIO_ACCESS_KEY` | Required when `BACKUP_PROVIDER=minio` |
 | `MINIO_SECRET_KEY` | Required when `BACKUP_PROVIDER=minio` |
 
+**Verified backups (18.3.0 / 19.2.0 and later).** `backup.sh` streams `pg_dumpall | gzip` through `backup-verify`, which computes size, sha256, md5 and CRC64NVME of the uploaded bytes, runs `gzip -t` on them and checks that the SQL ends with pg_dumpall's end-of-dump marker. After the upload `backup-finalize` reads the stored object's metadata (aws: CRC64NVME, uploaded with `--checksum-algorithm CRC64NVME`; gcp: md5; minio: size) and, only when everything matches, writes `<dump>.manifest.json` next to the dump. A dump without a manifest is not a backup. The backup credential needs write and read (HeadObject) on the prefix; it needs no list and no delete.
+
+**Retention cleanup.** The same image has a second entrypoint, `/usr/local/bin/backup-cleanup`, meant for its own cron workload with its own credential (list, read and delete on the prefix, no write). It applies grandfather-father-son retention to verified backups only: the newest backup of each of the `RETENTION_KEEP_DAILY` most recent days that have one, plus the newest of each of the `RETENTION_KEEP_WEEKLY` most recent ISO weeks. Dumps without a valid manifest (including all history from older images) and manifests from another `BACKUP_SOURCE` are never deleted. Each dump is deleted before its manifest.
+
+| Variable | Description |
+|---|---|
+| `BACKUP_PROVIDER`, `BACKUP_BUCKET`, `BACKUP_PREFIX` | As for the backup; the prefix must not be empty |
+| `BACKUP_SOURCE` | The backup job's `PG_HOST`; only manifests with this `source` count |
+| `RETENTION_KEEP_DAILY` | Default `7` (at least 1) |
+| `RETENTION_KEEP_WEEKLY` | Default `4` (0 disables the weekly tier) |
+| `RETENTION_MAX_AGE_HOURS` | Default `36`. When the newest verified backup is older, the run deletes nothing and exits 1 (`REFUSING: STALE`) |
+| `RETENTION_DRY_RUN` | `true` (default) only logs `WOULD DELETE` lines; `false` deletes |
+
+Exit codes: `0` for a completed run, a dry run, or a history shorter than `RETENTION_KEEP_DAILY` days (nothing deleted); `1` for a stale history, any listing, read or delete error, a bad setting, or any unexpected state.
+
 ### Redis
 
 | Variable | Description |
@@ -118,7 +133,11 @@ backups/
 │   └── backup.sh
 ├── postgres-backup/
 │   ├── Dockerfile
-│   └── backup.sh
+│   ├── backup.sh
+│   ├── bin/            # backup-verify, backup-finalize, backup-cleanup
+│   ├── lib/pgbackup/   # verification and retention logic
+│   ├── tests/          # unit tests + CI integration test
+│   └── variants.json   # Postgres base tag per major (PR test builds)
 ├── redis-backup/
 │   ├── Dockerfile
 │   └── backup.sh
@@ -158,6 +177,10 @@ To publish an image to GHCR, run the **Publish Image** workflow manually from th
 3. Click **Run workflow**
 
 The image will be pushed to `ghcr.io/controlplane-com/backup-images/<image>:<tag>`.
+
+## Pull Request Test Images
+
+Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup` the workflow also runs the unit tests and an integration test against Postgres and an S3-compatible store.
 
 ---
 

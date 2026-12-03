@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Retention cleanup over VERIFIED postgres backups (those with a manifest).
+
+Environment:
+  BACKUP_PROVIDER        aws | gcp | minio
+  BACKUP_BUCKET          bucket name
+  BACKUP_PREFIX          folder the backup job writes to (must not be empty)
+  BACKUP_SOURCE          the backup job's PG_HOST; manifests from another source are ignored
+  AWS_REGION             aws only
+  MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY   minio only
+  RETENTION_KEEP_DAILY   newest backup of each of the N most recent days that have one (default 7, >= 1)
+  RETENTION_KEEP_WEEKLY  newest backup of each of the N most recent ISO weeks that have one (default 4, >= 0)
+  RETENTION_MAX_AGE_HOURS  refuse (exit 1) when the newest verified backup is older (default 36, >= 1)
+  RETENTION_DRY_RUN      "true" (default) logs what would be deleted; "false" deletes
+
+Exit codes: 0 = done, dry run, or history shorter than the policy (nothing deleted);
+1 = refused or failed (stale backups, listing/read/delete error, bad config, any
+unexpected state). Dumps without a valid manifest are never deleted.
+"""
+
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+for _p in ("/usr/local/lib/pgbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "pgbackup")):
+        sys.path.insert(0, _p)
+        break
+
+from pgbackup import retention as r  # noqa: E402
+from pgbackup.store import Store, StoreError  # noqa: E402
+
+UNVERIFIED_DETAIL_LINES = 20
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def refuse(reason, detail):
+    log("REFUSING: %s: %s" % (reason, detail))
+    log("Nothing deleted.")
+    return 1
+
+
+class ConfigError(Exception):
+    pass
+
+
+def int_env(name, default, minimum):
+    raw = os.environ.get(name, "").strip()
+    if raw == "":
+        return default
+    try:
+        value = int(raw, 10)
+    except ValueError:
+        raise ConfigError("%s=%r is not an integer" % (name, raw))
+    if value < minimum:
+        raise ConfigError("%s=%d is below %d" % (name, value, minimum))
+    return value
+
+
+def load_config():
+    cfg = {}
+    for name in ("BACKUP_PROVIDER", "BACKUP_BUCKET", "BACKUP_PREFIX", "BACKUP_SOURCE"):
+        if not os.environ.get(name, "").strip():
+            raise ConfigError("Missing %s" % name)
+    cfg["prefix"] = r.normalize_prefix(os.environ["BACKUP_PREFIX"])
+    if not cfg["prefix"]:
+        raise ConfigError("BACKUP_PREFIX must name a folder, not the bucket root")
+    cfg["source"] = os.environ["BACKUP_SOURCE"].strip()
+    cfg["keep_daily"] = int_env("RETENTION_KEEP_DAILY", 7, 1)
+    cfg["keep_weekly"] = int_env("RETENTION_KEEP_WEEKLY", 4, 0)
+    cfg["max_age_hours"] = int_env("RETENTION_MAX_AGE_HOURS", 36, 1)
+    dry = os.environ.get("RETENTION_DRY_RUN", "true").strip().lower()
+    if dry not in ("true", "false"):
+        raise ConfigError("RETENTION_DRY_RUN=%r must be true or false" % dry)
+    cfg["dry_run"] = dry == "true"
+    return cfg
+
+
+def summarize_unverified(unverified):
+    if not unverified:
+        log("UNVERIFIED (kept): none")
+        return
+    unverified = sorted(unverified, key=lambda u: u[0].key)
+    total = sum(obj.size for obj, _ in unverified)
+    log("UNVERIFIED (kept): count=%d bytes=%d oldest=%s newest=%s"
+        % (len(unverified), total, unverified[0][0].key, unverified[-1][0].key))
+    for obj, reason in unverified[-UNVERIFIED_DETAIL_LINES:]:
+        log("UNVERIFIED (kept) %s: %s" % (obj.key, reason))
+    if len(unverified) > UNVERIFIED_DETAIL_LINES:
+        log("UNVERIFIED (kept) ... %d older not listed" % (len(unverified) - UNVERIFIED_DETAIL_LINES))
+
+
+def main():
+    try:
+        cfg = load_config()
+        store = Store.from_env()
+    except (ConfigError, StoreError) as exc:
+        return refuse("CONFIG", str(exc))
+
+    now = datetime.now(timezone.utc)
+    log("Retention cleanup of %s/ (source %s): keepDaily=%d keepWeekly=%d maxAgeHours=%d dryRun=%s"
+        % (store.url(cfg["prefix"]), cfg["source"], cfg["keep_daily"], cfg["keep_weekly"],
+           cfg["max_age_hours"], str(cfg["dry_run"]).lower()))
+
+    # 1. List (any error: delete nothing, exit 1)
+    try:
+        objects = store.list(cfg["prefix"])
+    except (StoreError, ValueError, KeyError) as exc:
+        return refuse("LIST_ERROR", str(exc))
+
+    # 2. Classify
+    dumps, manifests, ignored = r.classify(objects, cfg["prefix"])
+    log("Listed %d objects: %d dumps, %d manifests, %d other (ignored)"
+        % (len(objects), len(dumps), len(manifests), ignored))
+
+    # 3. Read every manifest (any read error: delete nothing, exit 1)
+    parsed = {}
+    for name, mobj in manifests.items():
+        try:
+            raw = store.read(mobj.key)
+        except StoreError as exc:
+            return refuse("READ_ERROR", "%s: %s" % (mobj.key, exc))
+        try:
+            parsed[name] = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            parsed[name] = None  # unreadable manifest: its dump stays unverified
+
+    backups, unverified, orphans = [], [], []
+    for name, dobj in dumps.items():
+        mobj = manifests.get(name)
+        if mobj is None:
+            unverified.append((dobj, "no manifest"))
+            continue
+        reason = r.check_backup(parsed[name], name, dobj, mobj, cfg["source"], store.provider)
+        if reason:
+            unverified.append((dobj, reason))
+            continue
+        backups.append(r.Backup(name, r.stamp_to_datetime(r.DUMP_RE.match(name).group(1)), dobj, mobj))
+    foreign_orphans = 0
+    for name, mobj in manifests.items():
+        if name in dumps:
+            continue
+        if r.check_manifest(parsed[name], name, mobj, cfg["source"]) is None:
+            orphans.append((mobj, r.stamp_to_datetime(r.DUMP_RE.match(name).group(1))))
+        else:
+            foreign_orphans += 1
+
+    if backups:
+        ordered = sorted(backups, key=lambda b: b.timestamp)
+        log("VERIFIED: count=%d oldest=%s newest=%s" % (len(backups), ordered[0].name, ordered[-1].name))
+    else:
+        log("VERIFIED: count=0")
+    summarize_unverified(unverified)
+    if foreign_orphans:
+        log("Manifests without a dump that fail verification (kept): %d" % foreign_orphans)
+
+    # 4-6. Decide, with the guards
+    p = r.plan(backups, orphans, now, cfg["keep_daily"], cfg["keep_weekly"], cfg["max_age_hours"])
+    if p.status == "stale":
+        return refuse("STALE", p.reason)
+    if p.status == "internal":
+        return refuse("INTERNAL", p.reason)
+    if p.status == "short":
+        log(p.reason)
+        log("RESULT dryRun=%s keep=%d delete=0 orphanManifests=0 unverified=%d"
+            % (str(cfg["dry_run"]).lower(), len(backups), len(unverified)))
+        return 0
+    if p.status != "ok":
+        return refuse("INTERNAL", "unexpected plan status %r" % p.status)
+
+    by_name = {b.name: b for b in backups}
+    for name in sorted(p.keep, key=lambda n: by_name[n].timestamp, reverse=True):
+        log("KEEP %s (%s) [%s]" % (by_name[name].dump.key, r.datetime_to_iso(by_name[name].timestamp),
+                                    "+".join(p.keep[name])))
+
+    # 7. Dry run
+    if cfg["dry_run"]:
+        for b in p.delete:
+            log("WOULD DELETE %s (%s)" % (b.dump.key, r.datetime_to_iso(b.timestamp)))
+        for o in p.orphan_deletes:
+            log("WOULD DELETE ORPHAN MANIFEST %s" % o.key)
+        log("RESULT dryRun=true keep=%d delete=%d orphanManifests=%d unverified=%d"
+            % (len(p.keep), len(p.delete), len(p.orphan_deletes), len(unverified)))
+        return 0
+
+    # 8. Real run: dump first, then its manifest (an interrupted run leaves an
+    #    orphan manifest, which is never counted and is removed later)
+    deleted = 0
+    for b in p.delete:
+        try:
+            store.delete(b.dump.key)
+            store.delete(b.manifest.key)
+        except StoreError as exc:
+            log("DELETE FAILED %s: %s" % (b.dump.key, exc))
+            log("RESULT dryRun=false kept=%d deleted=%d orphanManifests=0 unverified=%d"
+                % (len(p.keep), deleted, len(unverified)))
+            return 1
+        deleted += 1
+        log("DELETED %s (%s)" % (b.dump.key, r.datetime_to_iso(b.timestamp)))
+
+    # 9. Orphan manifests older than maxAgeHours
+    orphans_deleted = 0
+    for o in p.orphan_deletes:
+        try:
+            store.delete(o.key)
+        except StoreError as exc:
+            log("DELETE FAILED %s: %s" % (o.key, exc))
+            return 1
+        orphans_deleted += 1
+        log("DELETED ORPHAN MANIFEST %s" % o.key)
+
+    # 10. Done
+    log("RESULT dryRun=false kept=%d deleted=%d orphanManifests=%d unverified=%d"
+        % (len(p.keep), deleted, orphans_deleted, len(unverified)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:  # unexpected state: fail loudly, delete nothing more
+        print("REFUSING: UNEXPECTED: %s: %s" % (type(exc).__name__, exc), flush=True)
+        sys.exit(1)
