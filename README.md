@@ -15,6 +15,7 @@ Built images are published to the GitHub Container Registry under `ghcr.io/contr
 | `postgres-backup` | `postgres:18` | `pg_dumpall` |
 | `redis-backup` | `redis:7-bookworm` | `redis-cli --rdb` |
 | `tidb-backup` | `debian:bookworm-slim` | TiDB BR |
+| `yugabytedb-backup` | `yugabytedb/yugabyte` | `ysql_dumpall` |
 
 > **Manticore Search:** The backup source code for Manticore Search is maintained in a separate repository at [github.com/controlplane-com/manticore-orchestrator](https://github.com/controlplane-com/manticore-orchestrator).
 
@@ -25,6 +26,7 @@ Each image runs a single backup on container start and exits. They are intended 
 - **MySQL, MongoDB, Redis** — versioned independently of the database version, starting at `1.0` and incremented sequentially (e.g., `1.0`, `1.1`, `1.2`).
 - **PostgreSQL** — image versions are tied to the major PostgreSQL version. The minor version increments independently. For example, `17.1.0` targets `postgres:17` and `18.1.0` targets `postgres:18`.
 - **TiDB** — image versions match the TiDB release. For example, `8.5.3` corresponds to `pingcap/tidb:8.5.3`.
+- **YugabyteDB** — image versions match the YugabyteDB release without the build suffix. For example, `2025.2.9.1` is built `FROM yugabytedb/yugabyte:2025.2.9.1-b3` (`ysql_dumpall` must match the server release).
 
 ---
 
@@ -119,6 +121,19 @@ For Redis **cluster mode**, the following are also required:
 | `TIDB_PD_ADDR` | PD server address |
 | `AWS_REGION` | Required when `BACKUP_PROVIDER=aws` |
 
+### YugabyteDB
+
+| Variable | Description |
+|---|---|
+| `YSQL_HOST` | yb-tserver service address |
+| `YSQL_PORT` | YSQL port (default `5433`) |
+| `YSQL_USER` | Superuser (default `yugabyte`) |
+| `PGPASSWORD` | The superuser's password |
+| `BACKUP_PROVIDER` | `aws` or `gcp` |
+| `BACKUP_BUCKET` | Bucket name |
+| `BACKUP_PREFIX` | Folder prefix inside the bucket |
+| `AWS_REGION` | Required when `BACKUP_PROVIDER=aws` |
+
 ---
 
 ## Repository Structure
@@ -141,7 +156,10 @@ backups/
 ├── redis-backup/
 │   ├── Dockerfile
 │   └── backup.sh
-└── tidb-backup/
+├── tidb-backup/
+│   ├── Dockerfile
+│   └── backup.sh
+└── yugabytedb-backup/
     ├── Dockerfile
     └── backup.sh
 ```
@@ -164,7 +182,7 @@ make build-all
 make build-push-all REGISTRY=ghcr.io/your-org TAG=v1.0.0
 ```
 
-Valid `IMAGE` values: `cockroach-backup`, `postgres-backup`, `redis-backup`, `mongo-backup`, `mysql-backup`, `tidb-backup`.
+Valid `IMAGE` values: `cockroach-backup`, `postgres-backup`, `redis-backup`, `mongo-backup`, `mysql-backup`, `tidb-backup`, `yugabytedb-backup`.
 
 ---
 
