@@ -2,8 +2,9 @@
 """Retention cleanup over VERIFIED postgres backups (those with a manifest).
 
 Environment:
-  BACKUP_PROVIDER        aws | gcp | minio
-  BACKUP_BUCKET          bucket name
+  BACKUP_PROVIDER        aws | gcp | minio | volume
+  BACKUP_BUCKET          bucket name (not for volume)
+  BACKUP_DIR             volume only: the mounted folder
   BACKUP_PREFIX          folder the backup job writes to (must not be empty)
   BACKUP_SOURCE          the backup job's PG_HOST; manifests from another source are ignored
   AWS_REGION             aws only
@@ -63,7 +64,10 @@ def int_env(name, default, minimum):
 
 def load_config():
     cfg = {}
-    for name in ("BACKUP_PROVIDER", "BACKUP_BUCKET", "BACKUP_PREFIX", "BACKUP_SOURCE"):
+    required = ["BACKUP_PROVIDER", "BACKUP_PREFIX", "BACKUP_SOURCE"]
+    if os.environ.get("BACKUP_PROVIDER", "").strip().lower() != "volume":
+        required.insert(1, "BACKUP_BUCKET")
+    for name in required:
         if not os.environ.get(name, "").strip():
             raise ConfigError("Missing %s" % name)
     cfg["prefix"] = r.normalize_prefix(os.environ["BACKUP_PREFIX"])

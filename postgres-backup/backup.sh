@@ -4,6 +4,12 @@
 # then backup-finalize reads the stored object's metadata, compares it with the
 # stream's digests and writes <dump>.manifest.json. A dump without a manifest is
 # not a backup: every failure exits non-zero and writes no manifest.
+#
+# BACKUP_PROVIDER=volume writes to the folder BACKUP_DIR/BACKUP_PREFIX instead of a
+# bucket: the dump is written as .<name>.partial and renamed once the stream
+# passed, backup-finalize reads the file back, and a failed dump is removed.
+# RETENTION_INLINE=true runs backup-cleanup after a verified backup (the volume
+# shape: one job, one mount).
 set -euo pipefail
 
 export HOME="${HOME:-/tmp}"
@@ -17,13 +23,16 @@ echo "Starting Postgres backup job"
 : "${PG_PASSWORD:?Missing PG_PASSWORD}"
 
 # Validate backup variables
-: "${BACKUP_PROVIDER:?Missing BACKUP_PROVIDER (aws|gcp|minio)}"
-: "${BACKUP_BUCKET:?Missing BACKUP_BUCKET}"
+: "${BACKUP_PROVIDER:?Missing BACKUP_PROVIDER (aws|gcp|minio|volume)}"
 : "${BACKUP_PREFIX:?Missing BACKUP_PREFIX}"
 
 # Normalize provider
 BACKUP_PROVIDER="$(echo "${BACKUP_PROVIDER}" | tr '[:upper:]' '[:lower:]')"
 export BACKUP_PROVIDER
+
+if [ "${BACKUP_PROVIDER}" != "volume" ]; then
+  : "${BACKUP_BUCKET:?Missing BACKUP_BUCKET}"
+fi
 
 # Sanitize BACKUP_PREFIX (remove trailing slash)
 BACKUP_PREFIX="${BACKUP_PREFIX%/}"
@@ -35,9 +44,12 @@ KEY="${BACKUP_PREFIX}/${FILENAME}"
 
 WORKDIR="$(mktemp -d)"
 DIGEST="${WORKDIR}/digest.json"
+PARTIAL=""
 cleanup() {
   unset PGPASSWORD
   rm -rf "${WORKDIR}"
+  # volume: a dump that did not finish is not left on the volume
+  if [ -n "${PARTIAL}" ]; then rm -f "${PARTIAL}"; fi
 }
 trap cleanup EXIT
 
@@ -72,6 +84,25 @@ case "${BACKUP_PROVIDER}" in
       aws s3 cp - "s3://${BACKUP_BUCKET}/${KEY}" --endpoint-url "${MINIO_ENDPOINT}"
     }
     ;;
+  volume)
+    : "${BACKUP_DIR:?Missing BACKUP_DIR}"
+    if [ ! -d "${BACKUP_DIR}" ]; then
+      echo "BACKUP_DIR ${BACKUP_DIR} is not a directory (is the volume mounted?)" >&2
+      exit 1
+    fi
+    BACKUP_DIR="${BACKUP_DIR%/}"
+    export BACKUP_DIR
+    BACKUP_PREFIX="${BACKUP_PREFIX#/}"
+    KEY="${BACKUP_PREFIX}/${FILENAME}"
+    DEST_DIR="${BACKUP_DIR}/${BACKUP_PREFIX}"
+    mkdir -p "${DEST_DIR}"
+    # One job writes this folder: any partial file is from a run that died
+    find "${DEST_DIR}" -maxdepth 1 -type f -name '.*.partial' -delete
+    PARTIAL="${DEST_DIR}/.${FILENAME}.partial"
+    upload() {
+      cat > "${PARTIAL}"
+    }
+    ;;
   *)
     echo "Unsupported BACKUP_PROVIDER: ${BACKUP_PROVIDER}" >&2
     exit 1
@@ -81,7 +112,13 @@ esac
 export PGPASSWORD="${PG_PASSWORD}"
 
 echo "Running pg_dumpall against ${PG_HOST}:${PG_PORT}" >&2
-echo "Uploading to ${BACKUP_PROVIDER}://${BACKUP_BUCKET}/${KEY}"
+if [ "${BACKUP_PROVIDER}" = "volume" ]; then
+  LOCATION="${BACKUP_DIR}/${KEY}"
+  echo "Writing to ${LOCATION}"
+else
+  LOCATION="${BACKUP_PROVIDER}://${BACKUP_BUCKET}/${KEY}"
+  echo "Uploading to ${LOCATION}"
+fi
 
 set +e
 pg_dumpall \
@@ -106,6 +143,12 @@ if [ "${failed}" -ne 0 ]; then
   exit 1
 fi
 
+if [ "${BACKUP_PROVIDER}" = "volume" ]; then
+  sync "${PARTIAL}"
+  mv "${PARTIAL}" "${DEST_DIR}/${FILENAME}"
+  PARTIAL=""
+fi
+
 backup-finalize \
   --digest "${DIGEST}" \
   --key "${KEY}" \
@@ -115,4 +158,28 @@ backup-finalize \
 || { echo "Backup FAILED: no manifest written; ${KEY} is not a backup" >&2; exit 1; }
 
 echo "Backup completed successfully"
-echo "Stored at ${BACKUP_PROVIDER}://${BACKUP_BUCKET}/${KEY}"
+echo "Stored at ${LOCATION}"
+
+if [ "${RETENTION_INLINE:-false}" = "true" ]; then
+  echo "Running retention cleanup"
+  BACKUP_SOURCE="${PG_HOST}" backup-cleanup \
+  || { echo "The backup is stored and verified, but retention cleanup FAILED" >&2; exit 1; }
+fi
+
+if [ "${BACKUP_PROVIDER}" = "volume" ]; then
+  # The mount does not report the volume set's capacity, so compare what is stored
+  # with the size the template passes in.
+  used_kb="$(du -sk "${BACKUP_DIR}" 2>/dev/null | cut -f1 || true)"
+  if [ -n "${used_kb}" ]; then
+    used_mib=$((used_kb / 1024))
+    if [ -n "${BACKUP_VOLUME_CAPACITY_GIB:-}" ] && [ "${BACKUP_VOLUME_CAPACITY_GIB}" -gt 0 ] 2>/dev/null; then
+      pct=$((used_kb * 100 / (BACKUP_VOLUME_CAPACITY_GIB * 1024 * 1024)))
+      echo "Volume usage: ${used_mib} MiB of ${BACKUP_VOLUME_CAPACITY_GIB} GiB (${pct}%)"
+      if [ "${pct}" -ge 80 ]; then
+        echo "WARNING: the dump volume is ${pct}% full; raise its capacity or keep fewer backups" >&2
+      fi
+    else
+      echo "Volume usage: ${used_mib} MiB"
+    fi
+  fi
+fi

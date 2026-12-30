@@ -28,10 +28,11 @@ RUN apt-get update \
 COPY lib/pgbackup /usr/local/lib/pgbackup/pgbackup
 COPY backup.sh /usr/local/bin/backup.sh
 # backup-verify: stream filter; backup-finalize: stored-object check + manifest;
-# backup-cleanup: retention entrypoint (the cleanup cron sets it as `command`)
-COPY bin/backup-verify bin/backup-finalize bin/backup-cleanup /usr/local/bin/
+# backup-cleanup: retention entrypoint (the cleanup cron sets it as `command`);
+# restore: replays a verified dump (the restore cron sets it as `command`)
+COPY bin/backup-verify bin/backup-finalize bin/backup-cleanup bin/restore /usr/local/bin/
 RUN chmod 0755 /usr/local/bin/backup.sh /usr/local/bin/backup-verify \
-      /usr/local/bin/backup-finalize /usr/local/bin/backup-cleanup \
+      /usr/local/bin/backup-finalize /usr/local/bin/backup-cleanup /usr/local/bin/restore \
  && chmod -R a+rX /usr/local/lib/pgbackup \
  && python3 -c 'from awscrt import checksums; checksums.crc64nvme(b"x")'
 

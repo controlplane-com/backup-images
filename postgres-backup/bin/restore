@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Restore a verified pg_dumpall backup into the database.
+
+Environment:
+  PG_HOST, PG_PORT, PG_USER, PG_PASSWORD   the target database (as for backup.sh)
+  BACKUP_PROVIDER        aws | gcp | minio | volume, with that provider's settings
+  BACKUP_PREFIX          folder the backup job writes to
+  RESTORE_DUMP           dump to restore: a file name in the folder, or folder/name.
+                         Default: the newest dump in the folder that has a manifest.
+  RESTORE_FROM           read from this folder instead of BACKUP_PREFIX (the dumps
+                         of another database on the same volume or bucket)
+  RESTORE_ALLOW_NONEMPTY "true": restore although the target already holds tables
+  RESTORE_ALLOW_UNVERIFIED "true": restore a dump that has no manifest; it must
+                         still be a complete gzip that ends with pg_dumpall's marker
+
+Steps: pick the dump; read it once in full and compare its size and sha256 with
+the manifest; refuse a target that holds tables; replay with psql; report.
+Exit 0 only when the replay finished with no error other than "role/database
+already exists". The last line is `RESTORE COMPLETE ...` or `RESTORE FAILED: ...`.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import zlib
+
+for _p in ("/usr/local/lib/pgbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "pgbackup")):
+        sys.path.insert(0, _p)
+        break
+
+from pgbackup import restore as rs  # noqa: E402
+from pgbackup import retention as r  # noqa: E402
+from pgbackup.store import Store, StoreError  # noqa: E402
+from pgbackup.verify import StreamVerifier  # noqa: E402
+
+CHUNK = 1 << 20
+ERROR_LINES_SHOWN = 30
+
+USER_TABLES_SQL = """
+SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')
+"""
+
+
+class Refuse(Exception):
+    pass
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def flag(name):
+    value = os.environ.get(name, "false").strip().lower()
+    if value not in ("true", "false"):
+        raise Refuse("%s=%r must be true or false" % (name, value))
+    return value == "true"
+
+
+def pg_env():
+    env = dict(os.environ)
+    env["PGPASSWORD"] = os.environ["PG_PASSWORD"]
+    env["PGCONNECT_TIMEOUT"] = "15"
+    return env
+
+
+def psql_base(dbname):
+    return ["psql", "--no-psqlrc", "--host", os.environ["PG_HOST"], "--port", os.environ["PG_PORT"],
+            "--username", os.environ.get("PG_USER") or "root", "--dbname", dbname]
+
+
+def query(sql, dbname="postgres"):
+    proc = subprocess.run(psql_base(dbname) + ["-At", "-v", "ON_ERROR_STOP=1", "-c", sql],
+                          env=pg_env(), capture_output=True)
+    if proc.returncode != 0:
+        raise Refuse("cannot query the target database: %s"
+                     % (proc.stderr.decode(errors="replace").strip().splitlines() or ["psql failed"])[-1])
+    return proc.stdout.decode().strip()
+
+
+def pick_dump(store, folder):
+    """Returns (dump key, manifest dict or None)."""
+    allow_unverified = flag("RESTORE_ALLOW_UNVERIFIED")
+    wanted = os.environ.get("RESTORE_DUMP", "").strip().strip("/")
+    if wanted:
+        key = wanted if "/" in wanted else "%s/%s" % (folder, wanted)
+        name = os.path.basename(key)
+        try:
+            manifest = json.loads(store.read(rs.manifest_key(key)))
+        except (StoreError, ValueError, UnicodeDecodeError) as exc:
+            if allow_unverified:
+                log("No readable manifest for %s; RESTORE_ALLOW_UNVERIFIED=true" % key)
+                return key, None
+            raise Refuse("no readable manifest for %s (%s); a dump without a manifest is not a verified "
+                         "backup. RESTORE_ALLOW_UNVERIFIED=true restores it anyway." % (store.url(key), exc))
+        reason = rs.check_manifest_for_restore(manifest, name)
+        if reason:
+            raise Refuse("%s: %s" % (store.url(rs.manifest_key(key)), reason))
+        return key, manifest
+
+    try:
+        objects = store.list(folder)
+    except StoreError as exc:
+        raise Refuse("cannot list %s (%s). Name the dump with RESTORE_DUMP." % (store.url(folder), exc))
+    dumps, manifests, _ = r.classify(objects, folder)
+    for name in rs.newest_first(dumps):
+        if name not in manifests:
+            log("Skipping %s: no manifest" % name)
+            continue
+        try:
+            manifest = json.loads(store.read(manifests[name].key))
+        except (StoreError, ValueError, UnicodeDecodeError):
+            log("Skipping %s: manifest unreadable" % name)
+            continue
+        reason = rs.check_manifest_for_restore(manifest, name)
+        if reason:
+            log("Skipping %s: %s" % (name, reason))
+            continue
+        return dumps[name].key, manifest
+    hint = ""
+    if store.provider == "volume":
+        others = [f for f in store.folders() if f != folder.split("/")[0]]
+        if others:
+            hint = " Other folders on the volume: %s (set RESTORE_FROM to read one)." % ", ".join(others)
+    raise Refuse("no verified backup in %s.%s" % (store.url(folder), hint))
+
+
+def verify_dump(store, key, manifest):
+    """Read the whole dump once. Returns the plaintext head (for the version)."""
+    verifier = StreamVerifier(with_crc64nvme=False)
+    reader = store.open_read(key)
+    try:
+        for block in iter(lambda: reader.read(CHUNK), b""):
+            verifier.feed(block)
+    finally:
+        reader.close()
+    digest = verifier.finish()
+    if not digest["inflateComplete"]:
+        raise Refuse("%s is not a complete gzip stream (%s)"
+                     % (store.url(key), digest["inflateError"] or "truncated"))
+    if not digest["endMarker"]:
+        raise Refuse("%s does not end with pg_dumpall's completion marker" % store.url(key))
+    if manifest is not None:
+        if digest["size"] != manifest["size"]:
+            raise Refuse("%s is %d bytes; its manifest records %d"
+                         % (store.url(key), digest["size"], manifest["size"]))
+        if digest["sha256"] != manifest["sha256"]:
+            raise Refuse("sha256 of %s differs from its manifest" % store.url(key))
+        log("Verified %s: %d bytes, sha256 %s, taken %s from %s"
+            % (store.url(key), digest["size"], digest["sha256"],
+               manifest.get("timestamp"), manifest.get("source")))
+    else:
+        log("Checked %s: %d bytes, complete gzip, end marker present (no manifest)"
+            % (store.url(key), digest["size"]))
+    return verifier.head
+
+
+def check_target(head):
+    server = int(query("SHOW server_version_num")) // 10000
+    dumped = rs.dump_major(head)
+    log("Target is PostgreSQL %d; the dump was taken from PostgreSQL %s" % (server, dumped or "?"))
+    if dumped is not None and dumped > server:
+        raise Refuse("the dump is from PostgreSQL %d and the target is %d; "
+                     "a dump is restored into the same or a newer major" % (dumped, server))
+    databases = [d for d in query(
+        "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1").splitlines() if d]
+    holding = []
+    for db in databases:
+        count = int(query(USER_TABLES_SQL, db))
+        if count:
+            holding.append("%s (%d)" % (db, count))
+    if holding:
+        if flag("RESTORE_ALLOW_NONEMPTY"):
+            log("Target already holds tables in %s; RESTORE_ALLOW_NONEMPTY=true" % ", ".join(holding))
+        else:
+            raise Refuse("the target already holds tables in %s. Restore into a new, empty database; "
+                         "RESTORE_ALLOW_NONEMPTY=true replays over it anyway." % ", ".join(holding))
+    return databases
+
+
+def replay(store, key):
+    """Stream the dump through psql. Returns (psql exit, stderr lines, role lines dropped)."""
+    role = os.environ.get("PG_USER") or "root"
+    globals_filter = rs.GlobalsFilter(role)
+    stderr_file = tempfile.TemporaryFile()
+    psql = subprocess.Popen(psql_base("postgres") + ["--quiet", "--output", os.devnull, "--file", "-"],
+                            env=pg_env(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file)
+    inflate = zlib.decompressobj(wbits=31)
+    reader = store.open_read(key)
+    broken = False
+    try:
+        for block in iter(lambda: reader.read(CHUNK), b""):
+            data = inflate.decompress(block, CHUNK)
+            pending = inflate.unconsumed_tail
+            while True:
+                if data and not broken:
+                    try:
+                        psql.stdin.write(globals_filter.feed(data))
+                    except BrokenPipeError:
+                        broken = True  # psql stopped reading: its exit status says why
+                if not pending or inflate.eof:
+                    break
+                data = inflate.decompress(pending, CHUNK)
+                pending = inflate.unconsumed_tail
+            if broken:
+                break
+        if not broken:
+            try:
+                psql.stdin.write(globals_filter.feed(inflate.flush()) + globals_filter.finish())
+            except BrokenPipeError:
+                broken = True
+    finally:
+        try:
+            psql.stdin.close()
+        except BrokenPipeError:
+            pass
+        code = psql.wait()
+        try:
+            reader.close()
+        except StoreError:
+            if not broken:
+                raise
+    stderr_file.seek(0)
+    lines = stderr_file.read().decode(errors="replace").splitlines()
+    stderr_file.close()
+    return code, lines, globals_filter.dropped
+
+
+def main():
+    for name in ("PG_HOST", "PG_PORT", "PG_PASSWORD", "BACKUP_PROVIDER"):
+        if not os.environ.get(name, "").strip():
+            raise Refuse("Missing %s" % name)
+    folder = r.normalize_prefix(os.environ.get("RESTORE_FROM") or os.environ.get("BACKUP_PREFIX"))
+    if not folder and "/" not in os.environ.get("RESTORE_DUMP", ""):
+        raise Refuse("Missing BACKUP_PREFIX")
+    try:
+        store = Store.from_env()
+    except StoreError as exc:
+        raise Refuse(str(exc))
+
+    log("Restore into %s:%s" % (os.environ["PG_HOST"], os.environ["PG_PORT"]))
+    key, manifest = pick_dump(store, folder)
+    log("Dump: %s" % store.url(key))
+    try:
+        head = verify_dump(store, key, manifest)
+    except StoreError as exc:
+        raise Refuse("cannot read %s: %s" % (store.url(key), exc))
+    check_target(head)
+
+    log("Replaying the dump with psql (errors are listed at the end)")
+    try:
+        code, lines, dropped = replay(store, key)
+    except StoreError as exc:
+        raise Refuse("reading %s failed during the replay; the target is partly restored: %s"
+                     % (store.url(key), exc))
+    ignored, fatal = rs.classify_errors(lines)
+    for line in ignored:
+        log("ignored: %s" % line)
+    for line in fatal[:ERROR_LINES_SHOWN]:
+        log("error: %s" % line)
+    if len(fatal) > ERROR_LINES_SHOWN:
+        log("error: ... %d more" % (len(fatal) - ERROR_LINES_SHOWN))
+    if code != 0 or fatal:
+        raise Refuse("psql exited %d with %d error(s); the target is partly restored. "
+                     "Fix the cause and restore into a new, empty database." % (code, len(fatal)))
+
+    databases = [d for d in query(
+        "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1").splitlines() if d]
+    log("The password of role %s was left as the target has it (%d statement(s) for it skipped)"
+        % (os.environ.get("PG_USER") or "root", dropped))
+    log("RESTORE COMPLETE dump=%s databases=%s ignoredErrors=%d"
+        % (os.path.basename(key), ",".join(databases), len(ignored)))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Refuse as exc:
+        print("RESTORE FAILED: %s" % exc, flush=True)
+        sys.exit(1)
+    except Exception as exc:  # unexpected state: fail loudly
+        print("RESTORE FAILED: UNEXPECTED: %s: %s" % (type(exc).__name__, exc), flush=True)
+        sys.exit(1)

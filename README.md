@@ -36,7 +36,7 @@ All images support backing up to either AWS S3 or Google Cloud Storage. The targ
 
 Cloud credentials must be available at runtime — either via workload identity (recommended) or by injecting the appropriate environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for AWS, or `GOOGLE_APPLICATION_CREDENTIALS` for GCP).
 
-`postgres-backup` additionally supports `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets. See the PostgreSQL section below.
+`postgres-backup` additionally supports `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets, and `BACKUP_PROVIDER=volume` for a mounted folder (no bucket and no cloud credential). See the PostgreSQL section below.
 
 ---
 
@@ -97,6 +97,29 @@ Cloud credentials must be available at runtime — either via workload identity 
 
 Exit codes: `0` for a completed run, a dry run, or a history shorter than `RETENTION_KEEP_DAILY` days (nothing deleted); `1` for a stale history, any listing, read or delete error, a bad setting, or any unexpected state.
 
+**Volume destination (18.4.0 / 19.3.0 and later).** `BACKUP_PROVIDER=volume` writes to a folder instead of a bucket: mount a volume and set `BACKUP_DIR` to the mount path. `BACKUP_BUCKET` is not used; `BACKUP_PREFIX` is the folder under `BACKUP_DIR`, one per database. The dump is written as `.<name>.partial` and renamed once the stream has passed its checks, `backup-finalize` reads the file back and compares its sha256 with the stream's before it writes the manifest, and a dump that fails leaves nothing in the folder.
+
+| Variable | Description |
+|---|---|
+| `BACKUP_DIR` | Mount path of the volume (required for `volume`) |
+| `RETENTION_INLINE` | `true` runs `backup-cleanup` in the same job after a verified backup, with the `RETENTION_*` settings above and `BACKUP_SOURCE` set to `PG_HOST`. Meant for `volume`, where one job mounts the folder. Default `false` |
+| `BACKUP_VOLUME_CAPACITY_GIB` | Size of the volume. The mount does not report it, so the job prints what the folder holds against this number and warns from 80% |
+
+**Restore (18.4.0 / 19.3.0 and later).** A third entrypoint, `/usr/local/bin/restore`, replays a backup into the database named by `PG_HOST`, `PG_PORT`, `PG_USER` and `PG_PASSWORD`, from any provider (with that provider's settings as for the backup).
+
+1. It picks `RESTORE_DUMP`, or else the newest dump in the folder that has a manifest. A credential that cannot list the bucket (the backup credential on aws and minio) needs `RESTORE_DUMP`.
+2. It reads the dump once in full and refuses it unless it is a complete gzip that ends with pg_dumpall's marker and its size and sha256 equal the manifest's.
+3. It refuses a dump from a newer PostgreSQL major than the target, and a target that already holds tables.
+4. It replays the dump with `psql`. The statements that create the connecting role and set its password are left out, so the target keeps the password it has; every other role comes back with the password it had.
+5. It exits `0` and prints `RESTORE COMPLETE ...` only when the replay finished with no error other than "role or database already exists". Otherwise the last line is `RESTORE FAILED: ...` and the exit code is `1`.
+
+| Variable | Description |
+|---|---|
+| `RESTORE_DUMP` | File name in the folder, or `folder/name`. Default: the newest verified dump |
+| `RESTORE_FROM` | Read from this folder instead of `BACKUP_PREFIX`: the dumps of another database on the same volume or bucket |
+| `RESTORE_ALLOW_NONEMPTY` | `true` replays although the target already holds tables. Default `false` |
+| `RESTORE_ALLOW_UNVERIFIED` | `true` restores a dump that has no manifest (history from older images); it must still be a complete gzip that ends with the marker. Default `false` |
+
 ### Redis
 
 | Variable | Description |
@@ -149,8 +172,8 @@ backups/
 ├── postgres-backup/
 │   ├── Dockerfile
 │   ├── backup.sh
-│   ├── bin/            # backup-verify, backup-finalize, backup-cleanup
-│   ├── lib/pgbackup/   # verification and retention logic
+│   ├── bin/            # backup-verify, backup-finalize, backup-cleanup, restore
+│   ├── lib/pgbackup/   # stores, verification, retention and restore logic
 │   ├── tests/          # unit tests + CI integration test
 │   └── variants.json   # Postgres base tag per major (PR test builds)
 ├── redis-backup/
