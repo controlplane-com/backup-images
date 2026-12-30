@@ -445,7 +445,7 @@ if vol_backup_run main; then
           and .stored.checksum == $sha and .source == $src and .dump == $dump
           and .checks.endMarker == true and .checks.pgDumpallExit == 0' "${WORK}/vol-manifest.json" >/dev/null \
        && grep -q 'history shorter than policy, nothing to delete' "${WORK}/out" \
-       && grep -q '^Volume usage: [0-9]* MiB of 10 GiB' "${WORK}/out"; then
+       && grep -q '^Volume usage: [0-9]* MiB of [0-9]* GiB' "${WORK}/out"; then
       pass volume-backup "dump ${got_size} B + manifest only, manifest sha256 == file sha256, cleanup ran in the same job, usage line printed"
     else
       cat "${WORK}/vol-manifest.json"; fail volume-backup "manifest/file mismatch or cleanup/usage line missing (sha ${got_sha}, size ${got_size})"

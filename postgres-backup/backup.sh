@@ -167,16 +167,24 @@ if [ "${RETENTION_INLINE:-false}" = "true" ]; then
 fi
 
 if [ "${BACKUP_PROVIDER}" = "volume" ]; then
-  # The mount does not report the volume set's capacity, so compare what is stored
-  # with the size the template passes in.
+  # Report how full the volume is. A mount that enforces the volume set's size reports
+  # it; some report a placeholder (1 PiB), and then the size the template passes in
+  # (BACKUP_VOLUME_CAPACITY_GIB) is used.
   used_kb="$(du -sk "${BACKUP_DIR}" 2>/dev/null | cut -f1 || true)"
+  cap_kb="$(df -Pk "${BACKUP_DIR}" 2>/dev/null | awk 'NR == 2 {print $2}' || true)"
+  if ! [ "${cap_kb:-0}" -gt 0 ] 2>/dev/null || [ "${cap_kb}" -ge 1099511627776 ]; then
+    cap_kb=0
+    if [ "${BACKUP_VOLUME_CAPACITY_GIB:-0}" -gt 0 ] 2>/dev/null; then
+      cap_kb=$((BACKUP_VOLUME_CAPACITY_GIB * 1024 * 1024))
+    fi
+  fi
   if [ -n "${used_kb}" ]; then
     used_mib=$((used_kb / 1024))
-    if [ -n "${BACKUP_VOLUME_CAPACITY_GIB:-}" ] && [ "${BACKUP_VOLUME_CAPACITY_GIB}" -gt 0 ] 2>/dev/null; then
-      pct=$((used_kb * 100 / (BACKUP_VOLUME_CAPACITY_GIB * 1024 * 1024)))
-      echo "Volume usage: ${used_mib} MiB of ${BACKUP_VOLUME_CAPACITY_GIB} GiB (${pct}%)"
+    if [ "${cap_kb}" -gt 0 ]; then
+      pct=$((used_kb * 100 / cap_kb))
+      echo "Volume usage: ${used_mib} MiB of $((cap_kb / 1048576)) GiB (${pct}%)"
       if [ "${pct}" -ge 80 ]; then
-        echo "WARNING: the dump volume is ${pct}% full; raise its capacity or keep fewer backups" >&2
+        echo "WARNING: the dump volume is ${pct}% full; expand it or keep fewer backups" >&2
       fi
     else
       echo "Volume usage: ${used_mib} MiB"

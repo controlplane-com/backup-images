@@ -103,7 +103,7 @@ Exit codes: `0` for a completed run, a dry run, or a history shorter than `RETEN
 |---|---|
 | `BACKUP_DIR` | Mount path of the volume (required for `volume`) |
 | `RETENTION_INLINE` | `true` runs `backup-cleanup` in the same job after a verified backup, with the `RETENTION_*` settings above and `BACKUP_SOURCE` set to `PG_HOST`. Meant for `volume`, where one job mounts the folder. Default `false` |
-| `BACKUP_VOLUME_CAPACITY_GIB` | Size of the volume. The mount does not report it, so the job prints what the folder holds against this number and warns from 80% |
+| `BACKUP_VOLUME_CAPACITY_GIB` | Size of the volume, used when the mount does not report it (some report a placeholder of 1 PiB). The job prints what the folder holds against the volume's size and warns from 80% |
 
 **Restore (18.4.0 / 19.3.0 and later).** A third entrypoint, `/usr/local/bin/restore`, replays a backup into the database named by `PG_HOST`, `PG_PORT`, `PG_USER` and `PG_PASSWORD`, from any provider (with that provider's settings as for the backup).
 
