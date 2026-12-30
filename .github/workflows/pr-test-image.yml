@@ -149,7 +149,7 @@ jobs:
           run python3 -c 'import awscrt; from awscrt import checksums; print("awscrt", awscrt.__version__ if hasattr(awscrt, "__version__") else "?", checksums.crc64nvme(b"123456789") == 0xae8b14860a799888)' | tee /dev/stderr | grep -q 'True$'
           run gcloud storage objects describe --help > /dev/null
           run gsutil version
-          for b in backup.sh backup-verify backup-finalize backup-cleanup; do
+          for b in backup.sh backup-verify backup-finalize backup-cleanup restore; do
             run test -x "/usr/local/bin/${b}"
           done
           # unit tests inside the image (python + awscrt as shipped)

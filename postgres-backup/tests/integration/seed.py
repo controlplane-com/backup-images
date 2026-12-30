@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Seed a backdated backup history into an S3-compatible bucket (integration test).
+"""Seed a backdated backup history into an S3-compatible bucket, or with --dir into
+a folder the way the volume provider stores it (integration test).
 
 Runs inside the backup image (AWS CLI; endpoint and credentials from the
 environment: AWS_ENDPOINT_URL, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
@@ -15,14 +16,25 @@ the PUT response) and prints one line per seeded item for the test to check agai
 
 import argparse
 import gzip
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
 
+DIR = None  # --dir: write files under this folder instead of a bucket
+
+
 def put(bucket, key, data):
+    if DIR:
+        path = os.path.join(DIR, key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return None
     with tempfile.NamedTemporaryFile() as fh:
         fh.write(data)
         fh.flush()
@@ -47,8 +59,11 @@ def seed(bucket, prefix, source, dt, manifest=True, dump=True, size_delta=0, man
         m = {
             "manifestVersion": 1, "complete": True, "dump": name, "timestamp": iso(dt),
             "finishedAt": iso(dt + timedelta(minutes=1)), "source": manifest_source or source,
-            "provider": "minio", "size": size, "sha256": "seeded",
-            "stored": {"size": size, "etag": etag, "checksumAlgorithm": None, "checksum": None,
+            "provider": "volume" if DIR else "minio", "size": size,
+            "sha256": hashlib.sha256(data).hexdigest() if DIR else "seeded",
+            "stored": {"size": size, "etag": etag,
+                       "checksumAlgorithm": "SHA256" if DIR else None,
+                       "checksum": hashlib.sha256(data).hexdigest() if DIR else None,
                        "md5": None, "crc32c": None, "generation": None},
             "checks": {"pgDumpallExit": 0, "gzipTest": "ok", "endMarker": True}, "image": "seed",
         }
@@ -58,11 +73,16 @@ def seed(bucket, prefix, source, dt, manifest=True, dump=True, size_delta=0, man
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bucket", required=True)
+    ap.add_argument("--bucket", default="")
+    ap.add_argument("--dir", default="")
     ap.add_argument("--prefix", required=True)
     ap.add_argument("--source", required=True)
     ap.add_argument("--scenario", choices=["gfs", "stale", "short"], required=True)
     a = ap.parse_args()
+    if bool(a.bucket) == bool(a.dir):
+        ap.error("give exactly one of --bucket and --dir")
+    global DIR
+    DIR = a.dir or None
     now = datetime.now(timezone.utc).replace(microsecond=0)
     b, p, s = a.bucket, a.prefix.strip("/"), a.source
 
