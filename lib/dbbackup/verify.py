@@ -1,8 +1,8 @@
-"""Stream verification and stored-object comparison for postgres backups.
+"""Stream verification and stored-object comparison for backups.
 
 StreamVerifier sees exactly the bytes that are uploaded (the gzip stream) and
 computes their size, sha256, md5 and CRC64NVME, and inflates a copy to check that
-the SQL ends with pg_dumpall's end-of-dump marker. compare_stored() checks the
+the SQL ends with the dump tool's end-of-dump marker. compare_stored() checks the
 stored object's metadata against those digests. build_manifest() writes the record
 that marks a dump as a verified backup.
 """
@@ -10,6 +10,8 @@ that marks a dump as a verified backup.
 import base64
 import hashlib
 import zlib
+
+from . import engine as _engine
 
 try:  # awscrt ships with Debian's awscli; required for the aws provider only
     from awscrt import checksums as _crt_checksums
@@ -48,10 +50,25 @@ def has_end_marker(tail):
     return True
 
 
+def has_mysql_end_marker(tail):
+    """True when the plaintext ends with mysqldump's (or mariadb-dump's) last line.
+
+    Both print '-- Dump completed on <date>' ('-- Dump completed' with
+    --skip-dump-date) only after every object was dumped. Nothing but blank lines
+    may follow it.
+    """
+    lines = [line for line in tail.split(b"\n") if line.strip()]
+    return bool(lines) and lines[-1].startswith(b"-- Dump completed")
+
+
+END_MARKERS = {"postgres": has_end_marker, "mysql": has_mysql_end_marker}
+
+
 class StreamVerifier:
     """Feed it the uploaded bytes in order; finish() returns the digest dict."""
 
-    def __init__(self, with_crc64nvme=None):
+    def __init__(self, with_crc64nvme=None, engine=None):
+        self._has_end_marker = END_MARKERS[(engine or _engine.current()).name]
         if with_crc64nvme is None:
             with_crc64nvme = crc64nvme_available()
         self.size = 0
@@ -103,7 +120,7 @@ class StreamVerifier:
             "inflateComplete": inflate_complete,
             "inflateError": self._inflate_error,
             "plainSize": self.plain_size,
-            "endMarker": inflate_complete and has_end_marker(self._tail),
+            "endMarker": inflate_complete and self._has_end_marker(self._tail),
         }
 
 
@@ -144,7 +161,7 @@ def compare_stored(provider, digest, stored):
     return failures
 
 
-def build_manifest(*, dump, timestamp, finished_at, source, provider, digest, stored, pg_dumpall_exit, image):
+def build_manifest(*, dump, timestamp, finished_at, source, provider, digest, stored, dump_exit, image, engine=None):
     return {
         "manifestVersion": 1,
         "complete": True,
@@ -165,7 +182,7 @@ def build_manifest(*, dump, timestamp, finished_at, source, provider, digest, st
             "generation": stored.get("generation"),
         },
         "checks": {
-            "pgDumpallExit": pg_dumpall_exit,
+            (engine or _engine.current()).exit_key: dump_exit,
             "gzipTest": digest.get("gzipTest"),
             "endMarker": digest.get("endMarker"),
         },

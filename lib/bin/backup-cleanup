@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Retention cleanup over VERIFIED postgres backups (those with a manifest).
+"""Retention cleanup over VERIFIED backups (those with a manifest).
 
 Environment:
   BACKUP_PROVIDER        aws | gcp | minio | volume
   BACKUP_BUCKET          bucket name (not for volume)
   BACKUP_DIR             volume only: the mounted folder
   BACKUP_PREFIX          folder the backup job writes to (must not be empty)
-  BACKUP_SOURCE          the backup job's PG_HOST; manifests from another source are ignored
+  BACKUP_SOURCE          the backup job's database host; manifests from another source are ignored
   AWS_REGION             aws only
   MINIO_ENDPOINT, MINIO_ACCESS_KEY, MINIO_SECRET_KEY   minio only
   RETENTION_KEEP_DAILY   newest backup of each of the N most recent days that have one (default 7, >= 1)
@@ -24,13 +24,13 @@ import os
 import sys
 from datetime import datetime, timezone
 
-for _p in ("/usr/local/lib/pgbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
-    if os.path.isdir(os.path.join(_p, "pgbackup")):
+for _p in ("/usr/local/lib/dbbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..")):
+    if os.path.isdir(os.path.join(_p, "dbbackup")):
         sys.path.insert(0, _p)
         break
 
-from pgbackup import retention as r  # noqa: E402
-from pgbackup.store import Store, StoreError  # noqa: E402
+from dbbackup import retention as r  # noqa: E402
+from dbbackup.store import Store, StoreError  # noqa: E402
 
 UNVERIFIED_DETAIL_LINES = 20
 

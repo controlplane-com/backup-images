@@ -10,7 +10,7 @@ Built images are published to the GitHub Container Registry under `ghcr.io/contr
 
 | Image | Base | Tool |
 |---|---|---|
-| `mysql-backup` | `mysql:8-debian` | `mysqldump` |
+| `mysql-backup` | `debian:trixie-slim` | `mysqldump` (MySQL) and `mariadb-dump` (MariaDB) |
 | `mongo-backup` | `mongo:7-jammy` | `mongodump` |
 | `postgres-backup` | `postgres:18` | `pg_dumpall` |
 | `redis-backup` | `redis:7-bookworm` | `redis-cli --rdb` |
@@ -23,7 +23,7 @@ Each image runs a single backup on container start and exits. They are intended 
 
 ### Image Versioning
 
-- **MySQL, MongoDB, Redis** — versioned independently of the database version, starting at `1.0` and incremented sequentially (e.g., `1.0`, `1.1`, `1.2`).
+- **MySQL, MongoDB, Redis** — versioned independently of the database version, starting at `1.0` and incremented sequentially (e.g., `1.0`, `1.1`, `1.2`). `mysql-backup` 2.0.0 is the first on the shared library (new base image, both vendors' clients, verification, `minio` and `volume`, restore).
 - **PostgreSQL** — image versions are tied to the major PostgreSQL version. The minor version increments independently. For example, `17.1.0` targets `postgres:17` and `18.1.0` targets `postgres:18`.
 - **TiDB** — image versions match the TiDB release. For example, `8.5.3` corresponds to `pingcap/tidb:8.5.3`.
 - **YugabyteDB** — image versions match the YugabyteDB release without the build suffix. For example, `2025.2.9.1` is built `FROM yugabytedb/yugabyte:2025.2.9.1-b3` (`ysql_dumpall` must match the server release).
@@ -36,7 +36,7 @@ All images support backing up to either AWS S3 or Google Cloud Storage. The targ
 
 Cloud credentials must be available at runtime — either via workload identity (recommended) or by injecting the appropriate environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for AWS, or `GOOGLE_APPLICATION_CREDENTIALS` for GCP).
 
-`postgres-backup` additionally supports `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets, and `BACKUP_PROVIDER=volume` for a mounted folder (no bucket and no cloud credential). See the PostgreSQL section below.
+`postgres-backup` and `mysql-backup` additionally support `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets, and `BACKUP_PROVIDER=volume` for a mounted folder (no bucket and no cloud credential). Both are built on the shared library in `lib/`: they verify each dump, write a manifest next to it, prune old backups and carry a `restore` entrypoint. See the PostgreSQL and MySQL sections below.
 
 ---
 
@@ -55,8 +55,26 @@ Cloud credentials must be available at runtime — either via workload identity 
 | Variable | Description |
 |---|---|
 | `MYSQL_HOST` | Database host |
-| `MYSQL_PORT` | Database port |
+| `MYSQL_PORT` | Database port (default `3306`) |
 | `MYSQL_ROOT_PASSWORD` | Root password |
+| `MYSQL_DATABASE` | The database to back up |
+
+`mysql-backup` 2.x serves MySQL (8.0 and later) and MariaDB (10.11 and later) from one image. It asks the server which it is and uses that vendor's client: MySQL's `mysqldump` (the `mysql-9.7-lts` series, under `/opt/mysql`) or Debian's `mariadb-dump`. MySQL's client cannot log in to MariaDB, and neither vendor's dump is replayed into the other.
+
+A backup is one database (`MYSQL_DATABASE`) in one consistent snapshot: tables, views, triggers, stored routines and events. It holds no user accounts and no grants. The dump is named `mysql-<UTC stamp>.sql.gz`.
+
+The providers (`aws`, `gcp`, `minio`, `volume`), the verification, the manifest, the retention variables (`RETENTION_*`, `backup-cleanup`, `RETENTION_INLINE`) and the volume variables (`BACKUP_DIR`, `BACKUP_VOLUME_CAPACITY_GIB`) are the ones described for PostgreSQL below; the manifest records the dump client's exit status as `checks.dumpExit`.
+
+**Restore** — run the image with `/usr/local/bin/restore` as the command and the backup job's variables. It picks the newest dump that has a manifest (or `RESTORE_DUMP`), reads it in full and compares size and sha256 with the manifest, then replays it with the server's own client, which stops at the first error.
+
+| Variable | Description |
+|---|---|
+| `RESTORE_DUMP` | Dump to restore: a file name in the folder, or `folder/name`. Default: the newest verified dump |
+| `RESTORE_FROM` | Read this folder instead of `BACKUP_PREFIX` |
+| `RESTORE_ALLOW_UNVERIFIED` | `true` restores a dump that has no manifest; it must still be a complete dump |
+| `RESTORE_ALLOW_NONEMPTY` | `true` replays although the dumped database already holds tables on the target |
+
+It refuses a target of the other vendor, a target of an older release series than the dump (`9.7` into `8.4`, `11.8` into `10.11`), and a target whose database of that name already holds tables. The target keeps its own user accounts and passwords. The last log line is `RESTORE COMPLETE ...` or `RESTORE FAILED: ...`.
 
 ### MongoDB
 
@@ -164,17 +182,24 @@ For Redis **cluster mode**, the following are also required:
 
 ```
 backups/
+├── lib/                # shared backup library, copied into postgres-backup and mysql-backup
+│   ├── bin/            # backup-stream, backup-verify, backup-finalize, backup-cleanup
+│   ├── dbbackup/       # stores, verification, retention, restore helpers, per-engine settings
+│   └── tests/          # unit tests of the library
 ├── mongo-backup/
 │   ├── Dockerfile
 │   └── backup.sh
 ├── mysql-backup/
 │   ├── Dockerfile
-│   └── backup.sh
+│   ├── backup.sh       # picks the vendor's dump client, then runs backup-stream
+│   ├── bin/restore
+│   ├── lib/mybackup/   # MySQL- and MariaDB-specific restore logic
+│   └── tests/          # unit tests + CI integration test
 ├── postgres-backup/
 │   ├── Dockerfile
-│   ├── backup.sh
-│   ├── bin/            # backup-verify, backup-finalize, backup-cleanup, restore
-│   ├── lib/pgbackup/   # stores, verification, retention and restore logic
+│   ├── backup.sh       # runs pg_dumpall through backup-stream
+│   ├── bin/restore
+│   ├── lib/pgbackup/   # PostgreSQL-specific restore logic
 │   ├── tests/          # unit tests + CI integration test
 │   └── variants.json   # Postgres base tag per major (PR test builds)
 ├── redis-backup/
@@ -192,7 +217,7 @@ backups/
 
 ## Local Development
 
-Use the Makefile to build and push images locally. Set `REGISTRY`, `IMAGE`, and `TAG` as needed:
+Use the Makefile to build and push images locally. Set `REGISTRY`, `IMAGE`, and `TAG` as needed. The Makefile passes the shared library as a named build context (`--build-context lib=lib`); a plain `docker build postgres-backup/` or `mysql-backup/` fails without it.
 
 ```bash
 # Build a single image
@@ -222,7 +247,7 @@ The image will be pushed to `ghcr.io/controlplane-com/backup-images/<image>:<tag
 
 ## Pull Request Test Images
 
-Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup` the workflow also runs the unit tests and an integration test against Postgres and an S3-compatible store.
+Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup` and `mysql-backup` the workflow also runs the unit tests and an integration test against a real server and an S3-compatible store (`mysql-backup`: MySQL 9, 8.4 and 8.0, MariaDB 11.8 and 10.11). A change under `lib/` rebuilds and tests both.
 
 ---
 

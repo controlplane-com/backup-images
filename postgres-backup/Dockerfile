@@ -25,15 +25,21 @@ RUN apt-get update \
  # gosu is only used by the upstream server entrypoint, which this image replaces
  && rm -f /usr/local/bin/gosu
 
+# The shared backup library and its entrypoints come from the repo's lib/ folder,
+# passed as the named build context `lib` (--build-context lib=lib):
+#   backup-stream: dump | gzip | verify | store; backup-verify: stream filter;
+#   backup-finalize: stored-object check + manifest; backup-cleanup: retention
+#   entrypoint (the cleanup cron sets it as `command`)
+# restore replays a verified dump (the restore cron sets it as `command`).
+ENV BACKUP_ENGINE=postgres
+COPY --from=lib dbbackup /usr/local/lib/dbbackup/dbbackup
+COPY --from=lib bin/ /usr/local/bin/
 COPY lib/pgbackup /usr/local/lib/pgbackup/pgbackup
 COPY backup.sh /usr/local/bin/backup.sh
-# backup-verify: stream filter; backup-finalize: stored-object check + manifest;
-# backup-cleanup: retention entrypoint (the cleanup cron sets it as `command`);
-# restore: replays a verified dump (the restore cron sets it as `command`)
-COPY bin/backup-verify bin/backup-finalize bin/backup-cleanup bin/restore /usr/local/bin/
-RUN chmod 0755 /usr/local/bin/backup.sh /usr/local/bin/backup-verify \
+COPY bin/restore /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/backup.sh /usr/local/bin/backup-stream /usr/local/bin/backup-verify \
       /usr/local/bin/backup-finalize /usr/local/bin/backup-cleanup /usr/local/bin/restore \
- && chmod -R a+rX /usr/local/lib/pgbackup \
+ && chmod -R a+rX /usr/local/lib/pgbackup /usr/local/lib/dbbackup \
  && python3 -c 'from awscrt import checksums; checksums.crc64nvme(b"x")'
 
 ENTRYPOINT ["/usr/local/bin/backup.sh"]

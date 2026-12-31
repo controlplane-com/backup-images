@@ -3,7 +3,9 @@ name: PR Test Image
 # Builds every image a pull request changes and pushes it under a pr-<n> tag
 # (never a release tag: publish.yml stays the only source of those), then tests it.
 # postgres-backup builds one variant per Postgres major (postgres-backup/variants.json)
-# and runs its unit and integration tests.
+# and runs its unit and integration tests; mysql-backup runs its unit tests and an
+# integration test per server in its matrix below. A change under lib/ (the shared
+# backup library both images copy) rebuilds and tests both.
 
 on:
   pull_request:
@@ -36,6 +38,7 @@ jobs:
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       postgres: ${{ steps.matrix.outputs.postgres }}
+      mysql: ${{ steps.matrix.outputs.mysql }}
       postgres_variants: ${{ steps.matrix.outputs.postgres_variants }}
     steps:
       - uses: actions/checkout@v4
@@ -52,9 +55,10 @@ jobs:
           set -euo pipefail
           changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
           dirs="$(printf '%s\n' "${changed}" | awk -F/ 'NF > 1 && $1 !~ /^\./ {print $1}' | sort -u)"
-          # the workflow carries the postgres-backup integration test
-          if printf '%s\n' "${changed}" | grep -qx '.github/workflows/pr-test-image.yml'; then
-            dirs="$(printf '%s\npostgres-backup\n' "${dirs}" | sed '/^$/d' | sort -u)"
+          # the workflow carries the integration tests, and lib/ is built into both images
+          if printf '%s\n' "${changed}" | grep -qx '.github/workflows/pr-test-image.yml' \
+            || printf '%s\n' "${dirs}" | grep -qx lib; then
+            dirs="$(printf '%s\npostgres-backup\nmysql-backup\n' "${dirs}" | sed '/^$/d' | sort -u)"
           fi
           include='[]'
           for d in ${dirs}; do
@@ -77,6 +81,11 @@ jobs:
           else
             echo "postgres=false" >> "${GITHUB_OUTPUT}"
           fi
+          if printf '%s\n' "${dirs}" | grep -qx mysql-backup; then
+            echo "mysql=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "mysql=false" >> "${GITHUB_OUTPUT}"
+          fi
           echo "Images to build: ${include}"
 
       - name: Dockerfile default matches variants.json pg18
@@ -90,17 +99,24 @@ jobs:
 
   unit:
     needs: changes
-    if: needs.changes.outputs.postgres == 'true'
+    if: needs.changes.outputs.postgres == 'true' || needs.changes.outputs.mysql == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Shell syntax and shellcheck
         run: |
-          bash -n postgres-backup/backup.sh postgres-backup/tests/integration/run.sh
-          shellcheck postgres-backup/backup.sh postgres-backup/tests/integration/run.sh postgres-backup/tests/integration/fake-pg_dumpall
+          scripts="lib/bin/backup-stream postgres-backup/backup.sh postgres-backup/tests/integration/run.sh
+            postgres-backup/tests/integration/fake-pg_dumpall mysql-backup/backup.sh mysql-backup/tests/integration/run.sh"
+          # shellcheck disable=SC2086
+          for s in ${scripts}; do bash -n "${s}"; done
+          # shellcheck disable=SC2086
+          shellcheck ${scripts}
       - name: Unit tests (runner python)
-        working-directory: postgres-backup
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          for d in lib postgres-backup mysql-backup; do
+            echo "== ${d}"
+            (cd "${d}" && python3 -m unittest discover -s tests -v)
+          done
 
   build:
     needs: changes
@@ -127,6 +143,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.image }}
+          # the shared backup library (lib/); images that do not use it ignore it
+          build-contexts: lib=lib
           build-args: ${{ matrix.build_args }}
           push: true
           tags: ${{ env.REGISTRY_PREFIX }}/${{ matrix.image }}:${{ matrix.tag }}
@@ -149,13 +167,39 @@ jobs:
           run python3 -c 'import awscrt; from awscrt import checksums; print("awscrt", awscrt.__version__ if hasattr(awscrt, "__version__") else "?", checksums.crc64nvme(b"123456789") == 0xae8b14860a799888)' | tee /dev/stderr | grep -q 'True$'
           run gcloud storage objects describe --help > /dev/null
           run gsutil version
-          for b in backup.sh backup-verify backup-finalize backup-cleanup restore; do
+          for b in backup.sh backup-stream backup-verify backup-finalize backup-cleanup restore; do
             run test -x "/usr/local/bin/${b}"
           done
           # unit tests inside the image (python + awscrt as shipped)
-          docker run --rm -v "${PWD}/postgres-backup:/src:ro" -w /src --entrypoint python3 "${IMAGE}" \
-            -m unittest discover -s tests -v 2>&1 | tee unit.log
+          for d in lib postgres-backup; do
+            docker run --rm -v "${PWD}:/src:ro" -w "/src/${d}" -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 "${IMAGE}" \
+              -m unittest discover -s tests -v 2>&1 | tee -a unit.log
+          done
           if grep -q 'skipped' unit.log; then echo "::error::a unit test was skipped in the image"; exit 1; fi
+
+      - name: Smoke test (mysql-backup)
+        if: matrix.image == 'mysql-backup'
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/${{ matrix.image }}:${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          docker pull -q "${IMAGE}"
+          run() { docker run --rm --entrypoint "$1" "${IMAGE}" "${@:2}"; }
+          run /opt/mysql/usr/bin/mysqldump --version
+          run /opt/mysql/usr/bin/mysql --version
+          run mariadb-dump --version
+          run mariadb --version
+          run aws --version
+          run python3 -c 'from awscrt import checksums; print(checksums.crc64nvme(b"123456789") == 0xae8b14860a799888)' | tee /dev/stderr | grep -q 'True$'
+          run gcloud storage objects describe --help > /dev/null
+          run gsutil version
+          for b in backup.sh backup-stream backup-verify backup-finalize backup-cleanup restore; do
+            run test -x "/usr/local/bin/${b}"
+          done
+          [ "$(run printenv BACKUP_ENGINE)" = mysql ]
+          # unit tests inside the image (python as shipped)
+          docker run --rm -v "${PWD}:/src:ro" -w /src/mysql-backup -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 "${IMAGE}" \
+            -m unittest discover -s tests -v
 
   integration:
     needs: [changes, build]
@@ -183,3 +227,38 @@ jobs:
         run: |
           docker pull -q "${IMAGE}"
           bash postgres-backup/tests/integration/run.sh "${IMAGE}" "${PG_TAG}"
+
+  integration-mysql:
+    needs: [changes, build]
+    if: needs.changes.outputs.mysql == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # server: the server backed up and restored; other: a server of the other
+          # vendor, into which a restore must be refused
+          - { server: "mysql:9", other: "mariadb:11.8" }
+          - { server: "mysql:8.4", other: "" }
+          - { server: "mysql:8.0", other: "" }
+          - { server: "mariadb:11.8", other: "mysql:9" }
+          - { server: "mariadb:10.11", other: "" }
+    name: integration mysql-backup (${{ matrix.server }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Integration test (server + Silo)
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/mysql-backup:pr-${{ github.event.number }}
+          SERVER: ${{ matrix.server }}
+          OTHER: ${{ matrix.other }}
+        run: |
+          docker pull -q "${IMAGE}"
+          bash mysql-backup/tests/integration/run.sh "${IMAGE}" "${SERVER}" ${OTHER:+"${OTHER}"}

@@ -29,15 +29,15 @@ import sys
 import tempfile
 import zlib
 
-for _p in ("/usr/local/lib/pgbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
-    if os.path.isdir(os.path.join(_p, "pgbackup")):
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _p, _pkg in (("/usr/local/lib/dbbackup", "dbbackup"), (os.path.join(_HERE, "..", "..", "lib"), "dbbackup"),
+                 ("/usr/local/lib/pgbackup", "pgbackup"), (os.path.join(_HERE, "..", "lib"), "pgbackup")):
+    if os.path.isdir(os.path.join(_p, _pkg)) and _p not in sys.path:
         sys.path.insert(0, _p)
-        break
 
+from dbbackup.restorelib import Refuse, flag, log, pick_dump, restore_folder, verify_dump  # noqa: E402
+from dbbackup.store import Store, StoreError  # noqa: E402
 from pgbackup import restore as rs  # noqa: E402
-from pgbackup import retention as r  # noqa: E402
-from pgbackup.store import Store, StoreError  # noqa: E402
-from pgbackup.verify import StreamVerifier  # noqa: E402
 
 CHUNK = 1 << 20
 ERROR_LINES_SHOWN = 30
@@ -48,21 +48,6 @@ WHERE c.relkind IN ('r', 'p')
   AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')
 """
-
-
-class Refuse(Exception):
-    pass
-
-
-def log(msg):
-    print(msg, flush=True)
-
-
-def flag(name):
-    value = os.environ.get(name, "false").strip().lower()
-    if value not in ("true", "false"):
-        raise Refuse("%s=%r must be true or false" % (name, value))
-    return value == "true"
 
 
 def pg_env():
@@ -84,83 +69,6 @@ def query(sql, dbname="postgres"):
         raise Refuse("cannot query the target database: %s"
                      % (proc.stderr.decode(errors="replace").strip().splitlines() or ["psql failed"])[-1])
     return proc.stdout.decode().strip()
-
-
-def pick_dump(store, folder):
-    """Returns (dump key, manifest dict or None)."""
-    allow_unverified = flag("RESTORE_ALLOW_UNVERIFIED")
-    wanted = os.environ.get("RESTORE_DUMP", "").strip().strip("/")
-    if wanted:
-        key = wanted if "/" in wanted else "%s/%s" % (folder, wanted)
-        name = os.path.basename(key)
-        try:
-            manifest = json.loads(store.read(rs.manifest_key(key)))
-        except (StoreError, ValueError, UnicodeDecodeError) as exc:
-            if allow_unverified:
-                log("No readable manifest for %s; RESTORE_ALLOW_UNVERIFIED=true" % key)
-                return key, None
-            raise Refuse("no readable manifest for %s (%s); a dump without a manifest is not a verified "
-                         "backup. RESTORE_ALLOW_UNVERIFIED=true restores it anyway." % (store.url(key), exc))
-        reason = rs.check_manifest_for_restore(manifest, name)
-        if reason:
-            raise Refuse("%s: %s" % (store.url(rs.manifest_key(key)), reason))
-        return key, manifest
-
-    try:
-        objects = store.list(folder)
-    except StoreError as exc:
-        raise Refuse("cannot list %s (%s). Name the dump with RESTORE_DUMP." % (store.url(folder), exc))
-    dumps, manifests, _ = r.classify(objects, folder)
-    for name in rs.newest_first(dumps):
-        if name not in manifests:
-            log("Skipping %s: no manifest" % name)
-            continue
-        try:
-            manifest = json.loads(store.read(manifests[name].key))
-        except (StoreError, ValueError, UnicodeDecodeError):
-            log("Skipping %s: manifest unreadable" % name)
-            continue
-        reason = rs.check_manifest_for_restore(manifest, name)
-        if reason:
-            log("Skipping %s: %s" % (name, reason))
-            continue
-        return dumps[name].key, manifest
-    hint = ""
-    if store.provider == "volume":
-        others = [f for f in store.folders() if f != folder.split("/")[0]]
-        if others:
-            hint = " Other folders on the volume: %s (set RESTORE_FROM to read one)." % ", ".join(others)
-    raise Refuse("no verified backup in %s.%s" % (store.url(folder), hint))
-
-
-def verify_dump(store, key, manifest):
-    """Read the whole dump once. Returns the plaintext head (for the version)."""
-    verifier = StreamVerifier(with_crc64nvme=False)
-    reader = store.open_read(key)
-    try:
-        for block in iter(lambda: reader.read(CHUNK), b""):
-            verifier.feed(block)
-    finally:
-        reader.close()
-    digest = verifier.finish()
-    if not digest["inflateComplete"]:
-        raise Refuse("%s is not a complete gzip stream (%s)"
-                     % (store.url(key), digest["inflateError"] or "truncated"))
-    if not digest["endMarker"]:
-        raise Refuse("%s does not end with pg_dumpall's completion marker" % store.url(key))
-    if manifest is not None:
-        if digest["size"] != manifest["size"]:
-            raise Refuse("%s is %d bytes; its manifest records %d"
-                         % (store.url(key), digest["size"], manifest["size"]))
-        if digest["sha256"] != manifest["sha256"]:
-            raise Refuse("sha256 of %s differs from its manifest" % store.url(key))
-        log("Verified %s: %d bytes, sha256 %s, taken %s from %s"
-            % (store.url(key), digest["size"], digest["sha256"],
-               manifest.get("timestamp"), manifest.get("source")))
-    else:
-        log("Checked %s: %d bytes, complete gzip, end marker present (no manifest)"
-            % (store.url(key), digest["size"]))
-    return verifier.head
 
 
 def check_target(head):
@@ -242,9 +150,7 @@ def main():
     for name in ("PG_HOST", "PG_PORT", "PG_PASSWORD", "BACKUP_PROVIDER"):
         if not os.environ.get(name, "").strip():
             raise Refuse("Missing %s" % name)
-    folder = r.normalize_prefix(os.environ.get("RESTORE_FROM") or os.environ.get("BACKUP_PREFIX"))
-    if not folder and "/" not in os.environ.get("RESTORE_DUMP", ""):
-        raise Refuse("Missing BACKUP_PREFIX")
+    folder = restore_folder()
     try:
         store = Store.from_env()
     except StoreError as exc:
