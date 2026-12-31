@@ -240,6 +240,7 @@ jobs:
           # vendor, into which a restore must be refused
           - { server: "mysql:9", other: "mariadb:11.8" }
           - { server: "mysql:8.4", other: "" }
+          - { server: "mysql:8.0", other: "" }
           - { server: "mariadb:11.8", other: "mysql:9" }
           - { server: "mariadb:10.11", other: "" }
     name: integration mysql-backup (${{ matrix.server }})

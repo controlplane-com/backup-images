@@ -247,7 +247,7 @@ The image will be pushed to `ghcr.io/controlplane-com/backup-images/<image>:<tag
 
 ## Pull Request Test Images
 
-Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup` and `mysql-backup` the workflow also runs the unit tests and an integration test against a real server and an S3-compatible store (`mysql-backup`: MySQL 9 and 8.4, MariaDB 11.8 and 10.11). A change under `lib/` rebuilds and tests both.
+Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup` and `mysql-backup` the workflow also runs the unit tests and an integration test against a real server and an S3-compatible store (`mysql-backup`: MySQL 9, 8.4 and 8.0, MariaDB 11.8 and 10.11). A change under `lib/` rebuilds and tests both.
 
 ---
 
