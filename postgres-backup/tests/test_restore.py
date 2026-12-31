@@ -61,6 +61,15 @@ class TestGlobalsFilter(unittest.TestCase):
         self.assertIn(b"CREATE ROLE rooter;", expected)
         self.assertIn(b"PASSWORD 'SCRAM-SHA-256$4096:app'", expected)
 
+    def test_keep_roles_are_dropped_too(self):
+        f = rs.GlobalsFilter("root", ["app", "root", "", "missing"])
+        out = f.feed(GLOBALS + DATA) + f.finish()
+        self.assertEqual(f.dropped, 4)
+        self.assertNotIn(b"CREATE ROLE app;", out)
+        self.assertNotIn(b"PASSWORD 'SCRAM-SHA-256$4096:app'", out)
+        self.assertIn(b"CREATE ROLE rooter;", out)
+        self.assertTrue(out.endswith(DATA))
+
     def test_role_absent_from_the_dump_changes_nothing(self):
         out, dropped = run_filter("admin", GLOBALS + DATA, 13)
         self.assertEqual(out, GLOBALS + DATA)

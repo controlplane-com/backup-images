@@ -118,6 +118,7 @@ Exit codes: `0` for a completed run, a dry run, or a history shorter than `RETEN
 | `RESTORE_DUMP` | File name in the folder, or `folder/name`. Default: the newest verified dump |
 | `RESTORE_FROM` | Read from this folder instead of `BACKUP_PREFIX`: the dumps of another database on the same volume or bucket |
 | `RESTORE_ALLOW_NONEMPTY` | `true` replays although the target already holds tables. Default `false` |
+| `RESTORE_KEEP_ROLES` | Comma-separated roles, besides `PG_USER`, whose password and attributes stay as the target has them: a replication role owned by the target's cluster manager (Patroni's `repl`). 17.3.0 / 18.5.0 / 19.4.0 and later |
 | `RESTORE_ALLOW_UNVERIFIED` | `true` restores a dump that has no manifest (history from older images); it must still be a complete gzip that ends with the marker. Default `false` |
 
 ### Redis

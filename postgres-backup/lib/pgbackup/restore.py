@@ -27,18 +27,21 @@ class GlobalsFilter:
     the role the restore is connected as would put the OLD password on it: psql
     reconnects at every \\connect, so the replay would stop there, and the
     database would no longer accept the password in the release's secret. The
-    target's own role is kept as it is instead. Other roles are replayed
-    unchanged.
+    target's own role is kept as it is instead, and so is every role named in
+    `keep`. Other roles are replayed unchanged.
 
     Only the globals section (everything before the first \\connect) is looked
     at; after it the stream is passed through untouched.
     """
 
-    def __init__(self, role):
+    def __init__(self, role, keep=()):
+        # keep: more roles the target manages itself (a cluster manager's replication
+        # role, whose password the target's own configuration holds).
         self._drop = []
-        for form in _role_forms(role):
-            self._drop.append(b"CREATE ROLE " + form + b";")
-            self._drop.append(b"ALTER ROLE " + form + b" WITH ")
+        for name in [role] + [k for k in keep if k and k != role]:
+            for form in _role_forms(name):
+                self._drop.append(b"CREATE ROLE " + form + b";")
+                self._drop.append(b"ALTER ROLE " + form + b" WITH ")
         self._buf = b""
         self._passthrough = False
         self.dropped = 0
