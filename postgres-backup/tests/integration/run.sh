@@ -15,6 +15,16 @@
 #   gfs-real      cleanup deletes exactly that set (dump + manifest), keeps the rest
 #   stale         newest verified backup 48h old: exit 1, REFUSING: STALE, nothing deleted
 #   short         3 days of history: exit 0, nothing deleted
+# and for BACKUP_PROVIDER=volume (a docker volume mounted at /backup):
+#   volume-backup     dump + manifest in the folder, sha256 read back, cleanup in the same run
+#   volume-truncated  a dump cut short leaves nothing in the folder
+#   volume-gfs        cleanup on the folder deletes exactly the GFS set; a backup run prunes in the same job
+#   restore           an empty folder is refused; RESTORE_FROM restores another folder's dump into a
+#                     second server whose password differs: data equal, the target keeps its password,
+#                     other roles keep theirs
+#   restore-nonempty  a target that holds tables is refused
+#   restore-corrupt   a dump changed after its manifest was written is refused, target untouched
+#   restore-bucket    from the bucket with the writer credentials: by name works, "newest" cannot list
 set -uo pipefail
 
 IMAGE="${1:?usage: run.sh IMAGE PG_IMAGE_TAG}"
@@ -26,6 +36,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
 NET="pgbackup-itest-$$"
 PG="itest-pg-$$"
+PG2="itest-pg2-$$"
+PG3="itest-pg3-$$"
+VOL="pgbackup-itest-vol-$$"
 S3="itest-s3-$$"
 BUCKET="itest"
 SOURCE="${PG}"
@@ -33,12 +46,14 @@ ENDPOINT="http://${S3}:9000"
 
 secret() { openssl rand -hex "$1"; }
 PG_PASSWORD="$(secret 16)"
+PG2_PASSWORD="$(secret 16)"
+APP_PASSWORD="$(secret 16)"
 ROOT_USER="itroot$(secret 3)"
 ROOT_PASSWORD="$(secret 20)"
 WRITER_PASSWORD="$(secret 20)"
 CLEANER_PASSWORD="$(secret 20)"
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
-  for s in "${PG_PASSWORD}" "${ROOT_PASSWORD}" "${WRITER_PASSWORD}" "${CLEANER_PASSWORD}"; do
+  for s in "${PG_PASSWORD}" "${PG2_PASSWORD}" "${APP_PASSWORD}" "${ROOT_PASSWORD}" "${WRITER_PASSWORD}" "${CLEANER_PASSWORD}"; do
     echo "::add-mask::${s}"
   done
 fi
@@ -47,7 +62,8 @@ printf '[default]\ns3 =\n    addressing_style = path\n' > "${WORK}/aws.cfg"
 
 # shellcheck disable=SC2329  # invoked by the EXIT trap
 teardown() {
-  docker rm -f "${PG}" "${S3}" >/dev/null 2>&1
+  docker rm -f "${PG}" "${PG2}" "${PG3}" "${S3}" >/dev/null 2>&1
+  docker volume rm "${VOL}" >/dev/null 2>&1
   docker network rm "${NET}" >/dev/null 2>&1
   rm -rf "${WORK}"
 }
@@ -107,6 +123,67 @@ seed() {  # seed PREFIX SCENARIO > lines
     --entrypoint python3 "${IMAGE}" /it/seed.py --bucket "${BUCKET}" --prefix "$1" --source "${SOURCE}" --scenario "$2"
 }
 
+# volume provider: the docker volume stands in for the shared volume set
+vol_backup_run() {  # vol_backup_run PREFIX [extra docker args...]; output in $WORK/out
+  local prefix="$1"; shift
+  docker run --rm --network "${NET}" -v "${VOL}:/backup" \
+    -e PG_HOST="${PG}" -e PG_PORT=5432 -e PG_USER=postgres -e PG_PASSWORD="${PG_PASSWORD}" \
+    -e BACKUP_PROVIDER=volume -e BACKUP_DIR=/backup -e BACKUP_PREFIX="${prefix}" \
+    -e RETENTION_INLINE=true -e RETENTION_DRY_RUN=false -e BACKUP_VOLUME_CAPACITY_GIB=10 \
+    "$@" "${IMAGE}" > "${WORK}/out" 2>&1
+}
+
+vol_cleanup_run() {  # vol_cleanup_run PREFIX DRY_RUN; output in $WORK/out
+  docker run --rm -v "${VOL}:/backup" \
+    -e BACKUP_PROVIDER=volume -e BACKUP_DIR=/backup -e BACKUP_PREFIX="$1" -e BACKUP_SOURCE="${SOURCE}" \
+    -e RETENTION_KEEP_DAILY=7 -e RETENTION_KEEP_WEEKLY=4 -e RETENTION_MAX_AGE_HOURS=36 -e RETENTION_DRY_RUN="$2" \
+    --entrypoint /usr/local/bin/backup-cleanup "${IMAGE}" > "${WORK}/out" 2>&1
+}
+
+vol_sh() {  # a shell command in the image with the volume and $WORK mounted
+  docker run --rm -v "${VOL}:/backup" -v "${WORK}:/work" --entrypoint bash "${IMAGE}" -c "$1"
+}
+vol_files() { vol_sh "ls -A /backup/$1 2>/dev/null" | sort; }
+
+restore_run() {  # restore_run TARGET_HOST TARGET_PASSWORD [extra docker args...]; output in $WORK/out
+  local host="$1" pw="$2"; shift 2
+  docker run --rm --network "${NET}" -v "${VOL}:/backup" \
+    -e PG_HOST="${host}" -e PG_PORT=5432 -e PG_USER=postgres -e PG_PASSWORD="${pw}" \
+    "$@" --entrypoint /usr/local/bin/restore "${IMAGE}" > "${WORK}/out" 2>&1
+}
+
+# psql over the network (password auth; 127.0.0.1 inside the server container is trust)
+net_psql() {  # net_psql HOST USER PASSWORD DB SQL
+  docker run --rm --network "${NET}" -e PGPASSWORD="$3" -e PGCONNECT_TIMEOUT=10 --entrypoint psql "${IMAGE}" \
+    -h "$1" -U "$2" -d "$4" -Atc "$5" 2>&1
+}
+
+wait_pg() {
+  for _ in $(seq 1 90); do
+    docker exec "$1" psql -h 127.0.0.1 -U postgres -Atc 'select 1' >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# Independent GFS expectation from a seed listing: GNU date for the UTC day and
+# ISO week, newest first. Fills the keep array and $WORK/expect-delete (keys).
+declare -A seen_day=() seen_week=() keep=()
+gfs_expect() {  # gfs_expect KEY_PREFIX
+  local ts d w nd=0 nw=0
+  seen_day=(); seen_week=(); keep=()
+  while read -r ts; do
+    d="$(date -u -d "${ts}" +%F)"; w="$(date -u -d "${ts}" +%G-W%V)"
+    if [ -z "${seen_day[$d]:-}" ]; then seen_day[$d]=1; nd=$((nd + 1)); [ "${nd}" -le 7 ] && keep[$ts]=1; fi
+    if [ -z "${seen_week[$w]:-}" ]; then seen_week[$w]=1; nw=$((nw + 1)); [ "${nw}" -le 4 ] && keep[$ts]=1; fi
+  done < <(awk '$1 == "VERIFIED" {print $2}' "${WORK}/seed" | sort -r)
+  : > "${WORK}/expect-delete"
+  while read -r ts; do
+    [ -n "${keep[$ts]:-}" ] || echo "$1/postgres-${ts//:/-}.sql.gz" >> "${WORK}/expect-delete"
+  done < <(awk '$1 == "VERIFIED" {print $2}' "${WORK}/seed")
+  sort -o "${WORK}/expect-delete" "${WORK}/expect-delete"
+}
+
 # --- environment ---------------------------------------------------------------
 section "setup"
 docker network create "${NET}" >/dev/null
@@ -128,6 +205,8 @@ done
 
 # ~40 MB of SQL (~20 MB gzip): forces a multipart upload
 docker exec "${PG}" psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -qc 'CREATE DATABASE app'
+docker exec "${PG}" psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -qc \
+  "CREATE ROLE appuser LOGIN PASSWORD '${APP_PASSWORD}'"
 docker exec "${PG}" psql -h 127.0.0.1 -U postgres -d app -v ON_ERROR_STOP=1 -qc \
   "CREATE TABLE big AS SELECT i, md5(i::text || random()::text) AS a, md5(random()::text) AS b,
           md5(random()::text) AS c FROM generate_series(1, 400000) AS i"
@@ -271,20 +350,7 @@ section "retention GFS: seed"
 seed pg/gfs gfs > "${WORK}/seed" || { fail gfs-dry "seeding failed"; cat "${WORK}/seed"; }
 cat "${WORK}/seed"
 
-# Independent expectation: GNU date for the UTC day and ISO week, newest first
-declare -A seen_day=() seen_week=() keep=()
-nd=0; nw=0
-while read -r ts; do
-  d="$(date -u -d "${ts}" +%F)"; w="$(date -u -d "${ts}" +%G-W%V)"
-  if [ -z "${seen_day[$d]:-}" ]; then seen_day[$d]=1; nd=$((nd + 1)); [ "${nd}" -le 7 ] && keep[$ts]=1; fi
-  if [ -z "${seen_week[$w]:-}" ]; then seen_week[$w]=1; nw=$((nw + 1)); [ "${nw}" -le 4 ] && keep[$ts]=1; fi
-done < <(awk '$1 == "VERIFIED" {print $2}' "${WORK}/seed" | sort -r)
-key_of() { echo "pg/gfs/postgres-${1//:/-}.sql.gz"; }
-: > "${WORK}/expect-delete"
-while read -r ts; do
-  [ -n "${keep[$ts]:-}" ] || key_of "${ts}" >> "${WORK}/expect-delete"
-done < <(awk '$1 == "VERIFIED" {print $2}' "${WORK}/seed")
-sort -o "${WORK}/expect-delete" "${WORK}/expect-delete"
+gfs_expect pg/gfs
 orphan_old="$(awk '$1 == "ORPHAN_OLD" {print $2}' "${WORK}/seed")"
 echo "expected keep: ${#keep[@]}, expected delete: $(wc -l < "${WORK}/expect-delete"), orphan: ${orphan_old}"
 
@@ -358,6 +424,158 @@ if [ "${rc}" -eq 0 ] && grep -q 'history shorter than policy, nothing to delete'
   pass short "exit 0, 'history shorter than policy', $(wc -l < "${WORK}/after") objects unchanged"
 else
   fail short "rc ${rc} or bucket changed"
+fi
+
+# --- volume provider -------------------------------------------------------------------------
+section "volume: backup with cleanup in the same run"
+docker volume create "${VOL}" >/dev/null
+if vol_backup_run main; then
+  cat "${WORK}/out"
+  mapfile -t fs < <(vol_files main)
+  vdump="$(printf '%s\n' "${fs[@]}" | grep '\.sql\.gz$')"
+  if [ "${#fs[@]}" -ne 2 ] || [ -z "${vdump}" ] || [ "${fs[1]}" != "${vdump}.manifest.json" ]; then
+    fail volume-backup "expected one dump + its manifest and nothing else, got: ${fs[*]}"
+  else
+    vol_sh "cp /backup/main/${vdump}.manifest.json /work/vol-manifest.json"
+    got_sha="$(vol_sh "sha256sum /backup/main/${vdump}" | awk '{print $1}')"
+    got_size="$(vol_sh "stat -c %s /backup/main/${vdump}")"
+    if jq -e --arg sha "${got_sha}" --argjson size "${got_size}" --arg src "${SOURCE}" --arg dump "${vdump}" '
+          .manifestVersion == 1 and .complete == true and .provider == "volume" and .sha256 == $sha
+          and .size == $size and .stored.size == $size and .stored.checksumAlgorithm == "SHA256"
+          and .stored.checksum == $sha and .source == $src and .dump == $dump
+          and .checks.endMarker == true and .checks.pgDumpallExit == 0' "${WORK}/vol-manifest.json" >/dev/null \
+       && grep -q 'history shorter than policy, nothing to delete' "${WORK}/out" \
+       && grep -q '^Volume usage: [0-9]* MiB of [0-9]* GiB' "${WORK}/out"; then
+      pass volume-backup "dump ${got_size} B + manifest only, manifest sha256 == file sha256, cleanup ran in the same job, usage line printed"
+    else
+      cat "${WORK}/vol-manifest.json"; fail volume-backup "manifest/file mismatch or cleanup/usage line missing (sha ${got_sha}, size ${got_size})"
+    fi
+  fi
+else
+  cat "${WORK}/out"; fail volume-backup "backup.sh exited non-zero"
+fi
+
+section "volume: truncated dump"
+if vol_backup_run trunc -v "${HERE}/fake-pg_dumpall:/usr/local/bin/pg_dumpall:ro"; then
+  cat "${WORK}/out"; fail volume-truncated "backup.sh exited 0 on a truncated dump"
+else
+  cat "${WORK}/out"
+  left="$(vol_files trunc | wc -l)"
+  if [ "${left}" -eq 0 ] && grep -q 'VERIFY FAILED: end-marker' "${WORK}/out"; then
+    pass volume-truncated "exit non-zero, 'VERIFY FAILED: end-marker', nothing left in the folder"
+  else
+    fail volume-truncated "files left in the folder: ${left}"
+  fi
+fi
+
+section "volume: retention GFS"
+docker run --rm -v "${VOL}:/backup" -v "${HERE}:/it:ro" --entrypoint python3 "${IMAGE}" \
+  /it/seed.py --dir /backup --prefix gfs --source "${SOURCE}" --scenario gfs > "${WORK}/seed" \
+  || { fail volume-gfs "seeding failed"; cat "${WORK}/seed"; }
+gfs_expect gfs
+orphan_old="$(awk '$1 == "ORPHAN_OLD" {print $2}' "${WORK}/seed")"
+vol_files gfs > "${WORK}/before-keys"
+vol_cleanup_run gfs true; rc_dry=$?
+grep '^WOULD DELETE gfs/' "${WORK}/out" | awk '{print $3}' | sort > "${WORK}/would"
+vol_files gfs > "${WORK}/after-dry"
+vol_cleanup_run gfs false; rc_real=$?
+cat "${WORK}/out"
+{ sed 's#^gfs/##' "${WORK}/expect-delete"; sed -e 's#^gfs/##' -e 's/$/.manifest.json/' "${WORK}/expect-delete"; echo "${orphan_old#gfs/}"; } | sort > "${WORK}/gone"
+comm -23 "${WORK}/before-keys" "${WORK}/gone" > "${WORK}/expect-after"
+vol_files gfs > "${WORK}/after-keys"
+if [ "${rc_dry}" -eq 0 ] && [ "${rc_real}" -eq 0 ] && [ -s "${WORK}/expect-delete" ] \
+   && diff -u "${WORK}/expect-delete" "${WORK}/would" \
+   && diff -q "${WORK}/before-keys" "${WORK}/after-dry" >/dev/null \
+   && diff -u "${WORK}/expect-after" "${WORK}/after-keys" \
+   && grep -q "^RESULT dryRun=false kept=${#keep[@]} deleted=$(wc -l < "${WORK}/expect-delete") orphanManifests=1 unverified=4$" "${WORK}/out"; then
+  # a backup run into the same folder prunes in the same job and keeps its own dump
+  if vol_backup_run gfs && grep -q '^RESULT dryRun=false ' "${WORK}/out"; then
+    newest="$(sed -n 's#^Stored at /backup/gfs/##p' "${WORK}/out")"
+    if [ -n "${newest}" ] && grep -q "^KEEP gfs/${newest} " "${WORK}/out"; then
+      pass volume-gfs "dry run == independent GFS set ($(wc -l < "${WORK}/would") dumps), folder unchanged; real run leaves exactly the expected $(wc -l < "${WORK}/after-keys") files; a backup run pruned in the same job and kept ${newest}"
+    else
+      cat "${WORK}/out"; fail volume-gfs "the new dump is not in the keep set"
+    fi
+  else
+    cat "${WORK}/out"; fail volume-gfs "backup with inline cleanup failed"
+  fi
+else
+  fail volume-gfs "dry ${rc_dry} / real ${rc_real}: delete set or remaining files differ"
+fi
+
+# --- restore -----------------------------------------------------------------------------------
+section "restore: targets"
+docker run -d --name "${PG2}" --network "${NET}" -e POSTGRES_PASSWORD="${PG2_PASSWORD}" "postgres:${PG_TAG}" >/dev/null
+docker run -d --name "${PG3}" --network "${NET}" -e POSTGRES_PASSWORD="${PG2_PASSWORD}" "postgres:${PG_TAG}" >/dev/null
+if ! { wait_pg "${PG2}" && wait_pg "${PG3}"; }; then echo "restore targets not ready"; exit 1; fi
+src_rows="$(docker exec "${PG}" psql -h 127.0.0.1 -U postgres -d app -Atc 'select count(*), md5(string_agg(a, chr(44) order by i)) from big')"
+echo "source rows|md5: ${src_rows}"
+
+section "restore: volume, another folder's dump, target with a different password"
+restore_run "${PG2}" "${PG2_PASSWORD}" -e BACKUP_PROVIDER=volume -e BACKUP_DIR=/backup -e BACKUP_PREFIX=newrel; rc_empty=$?
+cat "${WORK}/out"
+empty_ok=0
+if [ "${rc_empty}" -eq 1 ] && grep -q '^RESTORE FAILED: no verified backup in /backup/newrel' "${WORK}/out" \
+   && grep -q 'Other folders on the volume: .*main' "${WORK}/out"; then empty_ok=1; fi
+if restore_run "${PG2}" "${PG2_PASSWORD}" -e BACKUP_PROVIDER=volume -e BACKUP_DIR=/backup -e BACKUP_PREFIX=newrel -e RESTORE_FROM=main; then
+  cat "${WORK}/out"
+  dst_rows="$(net_psql "${PG2}" postgres "${PG2_PASSWORD}" app 'select count(*), md5(string_agg(a, chr(44) order by i)) from big')"
+  old_pw="$(net_psql "${PG2}" postgres "${PG_PASSWORD}" postgres 'select 1')"
+  app_pw="$(net_psql "${PG2}" appuser "${APP_PASSWORD}" app 'select current_user')"
+  echo "target rows|md5: ${dst_rows}; source password on target: ${old_pw##*FATAL:}; appuser: ${app_pw}"
+  if [ "${empty_ok}" -eq 1 ] && [ "${dst_rows}" = "${src_rows}" ] && [ "${app_pw}" = "appuser" ] \
+     && echo "${old_pw}" | grep -q 'password authentication failed' \
+     && grep -q '^RESTORE COMPLETE dump=postgres-.*databases=.*app' "${WORK}/out"; then
+    pass restore "empty folder refused with a pointer to 'main'; RESTORE_FROM=main: ${dst_rows%%|*} rows, md5 equal to the source; target keeps its own password (source password refused); appuser logs in with its restored password"
+  else
+    fail restore "empty_ok=${empty_ok} rows '${dst_rows}' vs '${src_rows}', appuser '${app_pw}'"
+  fi
+else
+  cat "${WORK}/out"; fail restore "restore exited non-zero"
+fi
+
+section "restore: target that already holds tables"
+restore_run "${PG2}" "${PG2_PASSWORD}" -e BACKUP_PROVIDER=volume -e BACKUP_DIR=/backup -e BACKUP_PREFIX=main; rc=$?
+cat "${WORK}/out"
+again="$(net_psql "${PG2}" postgres "${PG2_PASSWORD}" app 'select count(*) from big')"
+if [ "${rc}" -eq 1 ] && grep -q '^RESTORE FAILED: the target already holds tables in app' "${WORK}/out" \
+   && [ "${again}" = "${src_rows%%|*}" ]; then
+  pass restore-nonempty "exit 1, 'the target already holds tables in app', row count unchanged (${again})"
+else
+  fail restore-nonempty "rc ${rc}, rows ${again}"
+fi
+
+section "restore: dump changed after its manifest was written"
+vol_sh "mkdir -p /backup/bad && cp /backup/main/* /backup/bad/ && f=/backup/bad/${vdump} \
+  && printf 'X' | dd of=\"\$f\" bs=1 seek=\$(( \$(stat -c %s \"\$f\") / 2 )) conv=notrunc status=none"
+restore_run "${PG3}" "${PG2_PASSWORD}" -e BACKUP_PROVIDER=volume -e BACKUP_DIR=/backup -e BACKUP_PREFIX=bad; rc=$?
+cat "${WORK}/out"
+has_app="$(net_psql "${PG3}" postgres "${PG2_PASSWORD}" postgres "select count(*) from pg_database where datname = 'app'")"
+if [ "${rc}" -eq 1 ] && grep -Eq '^RESTORE FAILED: (sha256 of .* differs|.* is not a complete gzip stream)' "${WORK}/out" \
+   && [ "${has_app}" = "0" ]; then
+  pass restore-corrupt "exit 1, '$(grep '^RESTORE FAILED' "${WORK}/out" | cut -c1-70)...', target untouched"
+else
+  fail restore-corrupt "rc ${rc}, app database on target: ${has_app}"
+fi
+
+section "restore: from the bucket with the writer credentials"
+bdump="$(keys pg/backup | grep '\.sql\.gz$')"
+minio_args=(-e BACKUP_PROVIDER=minio -e BACKUP_BUCKET="${BUCKET}" -e BACKUP_PREFIX=pg/backup
+  -e MINIO_ENDPOINT="${ENDPOINT}" -e MINIO_ACCESS_KEY=pg-backup-writer -e MINIO_SECRET_KEY="${WRITER_PASSWORD}")
+restore_run "${PG3}" "${PG2_PASSWORD}" "${minio_args[@]}"; rc_list=$?
+cat "${WORK}/out"
+list_ok=0
+if [ "${rc_list}" -eq 1 ] && grep -q '^RESTORE FAILED: cannot list .* Name the dump with RESTORE_DUMP' "${WORK}/out"; then list_ok=1; fi
+if restore_run "${PG3}" "${PG2_PASSWORD}" "${minio_args[@]}" -e RESTORE_DUMP="${bdump##*/}"; then
+  cat "${WORK}/out"
+  dst_rows="$(net_psql "${PG3}" postgres "${PG2_PASSWORD}" app 'select count(*), md5(string_agg(a, chr(44) order by i)) from big')"
+  if [ "${list_ok}" -eq 1 ] && [ "${dst_rows}" = "${src_rows}" ]; then
+    pass restore-bucket "without RESTORE_DUMP: refused (the writer cannot list); RESTORE_DUMP=${bdump##*/}: ${dst_rows%%|*} rows, md5 equal to the source"
+  else
+    fail restore-bucket "list_ok=${list_ok}, rows '${dst_rows}' vs '${src_rows}'"
+  fi
+else
+  cat "${WORK}/out"; fail restore-bucket "restore exited non-zero"
 fi
 
 # --- summary --------------------------------------------------------------------------------

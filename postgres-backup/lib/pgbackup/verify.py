@@ -19,6 +19,7 @@ except ImportError:  # pragma: no cover - depends on the environment
 # pg_dumpall prints this only after every database was dumped.
 END_MARKER_LINE = b"-- PostgreSQL database cluster dump complete"
 TAIL_BYTES = 4096
+HEAD_BYTES = 4096
 _INFLATE_STEP = 1 << 20
 
 
@@ -60,10 +61,13 @@ class StreamVerifier:
         self._inflate = zlib.decompressobj(wbits=31)  # gzip container
         self._inflate_error = None
         self._tail = b""
+        self.head = b""  # first HEAD_BYTES of the SQL (carries the server version)
         self.plain_size = 0
 
     def _keep_tail(self, data):
         if data:
+            if len(self.head) < HEAD_BYTES:
+                self.head += data[: HEAD_BYTES - len(self.head)]
             self.plain_size += len(data)
             self._tail = (self._tail + data)[-TAIL_BYTES:]
 
@@ -127,6 +131,12 @@ def compare_stored(provider, digest, stored):
             failures.append("stored object has no md5 hash")
         elif stored.get("md5") != digest["md5"]:
             failures.append("stored md5 differs from the stream")
+    elif provider == "volume":
+        # the file was read back from the volume in full
+        if stored.get("checksumAlgorithm") != "SHA256" or not stored.get("checksum"):
+            failures.append("stored file has no sha256 read-back")
+        elif stored.get("checksum") != digest["sha256"]:
+            failures.append("stored sha256 differs from the stream")
     elif provider == "minio":
         pass  # size only: a CLI-default multipart checksum is composite
     else:

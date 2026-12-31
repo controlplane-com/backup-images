@@ -160,7 +160,12 @@ def check_backup(manifest, dump_name, dump_obj, manifest_obj, source, provider):
         return "manifest has no stored-object record"
     if stored.get("size") != manifest["size"]:
         return "manifest stored size differs from streamed size"
-    if provider == "gcp":
+    if provider == "volume":
+        # a folder listing has no checksum: the manifest must carry the read-back
+        # sha256 the backup job took, and the file size must still match (above)
+        if stored.get("checksumAlgorithm") != "SHA256" or stored.get("checksum") != manifest.get("sha256"):
+            return "manifest has no sha256 read-back of the stored file"
+    elif provider == "gcp":
         if not stored.get("md5") or stored.get("md5") != dump_obj.md5:
             return "dump md5 differs from manifest"
     else:
