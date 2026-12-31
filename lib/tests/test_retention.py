@@ -5,9 +5,9 @@ import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from pgbackup import retention as r  # noqa: E402
+from dbbackup import retention as r  # noqa: E402
 
 UTC = timezone.utc
 SOURCE = "rel-postgres.gvc.cpln.local"

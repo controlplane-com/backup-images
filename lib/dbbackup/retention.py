@@ -1,4 +1,4 @@
-"""Retention decisions for verified Postgres backups.
+"""Retention decisions for verified backups.
 
 Pure functions only: no network, no subprocess, no clock. backup-cleanup does the
 listing, reading and deleting and passes everything in, which keeps this module
@@ -10,11 +10,13 @@ the `keep_daily` most recent UTC days that have one, plus the newest of each of 
 HAVE a backup, so a gap in backups never expires the last good ones.
 """
 
-import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-DUMP_RE = re.compile(r"^postgres-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\dZ)\.sql\.gz$")
+from . import engine as _engine
+
+# <engine prefix>-<UTC stamp>.sql.gz, for the engine named by BACKUP_ENGINE
+DUMP_RE = _engine.dump_re()
 MANIFEST_SUFFIX = ".manifest.json"
 MANIFEST_VERSION = 1
 # A manifest's timestamp may not be later than the manifest object's own

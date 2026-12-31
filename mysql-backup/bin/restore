@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+"""Restore a verified backup into a MySQL or MariaDB server.
+
+Environment:
+  MYSQL_HOST, MYSQL_PORT, MYSQL_ROOT_PASSWORD   the target server (as for backup.sh)
+  BACKUP_PROVIDER        aws | gcp | minio | volume, with that provider's settings
+  BACKUP_PREFIX          folder the backup job writes to
+  RESTORE_DUMP           dump to restore: a file name in the folder, or folder/name.
+                         Default: the newest dump in the folder that has a manifest.
+  RESTORE_FROM           read from this folder instead of BACKUP_PREFIX (the dumps
+                         of another database on the same volume or bucket)
+  RESTORE_ALLOW_NONEMPTY "true": restore although the database already holds tables
+  RESTORE_ALLOW_UNVERIFIED "true": restore a dump that has no manifest; it must
+                         still be a complete gzip that ends with the dump's last line
+
+A dump holds one database (the one the backup job was given) and no user accounts:
+the target keeps its own users and passwords. The dump creates the database under
+the name it had when the backup was taken.
+
+Steps: pick the dump; read it once in full and compare its size and sha256 with
+the manifest; refuse a server of the other vendor or an older release series, and a
+database that holds tables; replay with the server's own client; report.
+Exit 0 only when the replay finished with no error. The last line is
+`RESTORE COMPLETE ...` or `RESTORE FAILED: ...`.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import zlib
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _p, _pkg in (("/usr/local/lib/dbbackup", "dbbackup"), (os.path.join(_HERE, "..", "..", "lib"), "dbbackup"),
+                 ("/usr/local/lib/mybackup", "mybackup"), (os.path.join(_HERE, "..", "lib"), "mybackup")):
+    if os.path.isdir(os.path.join(_p, _pkg)) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from dbbackup.restorelib import Refuse, flag, log, pick_dump, restore_folder, verify_dump  # noqa: E402
+from dbbackup.store import Store, StoreError  # noqa: E402
+from mybackup import restore as rs  # noqa: E402
+
+CHUNK = 1 << 20
+ERROR_LINES_SHOWN = 30
+MYSQL_CLIENT = "/opt/mysql/usr/bin/mysql"
+MARIADB_CLIENT = "mariadb"
+
+
+def client_env():
+    env = dict(os.environ)
+    env["MYSQL_PWD"] = os.environ["MYSQL_ROOT_PASSWORD"]
+    return env
+
+
+def client_base(client):
+    return [client, "--host", os.environ["MYSQL_HOST"], "--port", os.environ.get("MYSQL_PORT") or "3306",
+            "--user", "root", "--connect-timeout", "15"]
+
+
+def _run_query(client, sql):
+    proc = subprocess.run(client_base(client) + ["--batch", "--skip-column-names", "-e", sql],
+                          env=client_env(), capture_output=True)
+    error = (proc.stderr.decode(errors="replace").strip().splitlines() or ["the client failed"])[-1]
+    return proc.returncode, proc.stdout.decode(errors="replace").strip(), error
+
+
+def connect():
+    """Returns (client that can log in, server version text).
+
+    MySQL's client is tried first, then MariaDB's: MySQL's cannot log in to
+    MariaDB (it no longer carries mysql_native_password).
+    """
+    errors = []
+    for client in (MYSQL_CLIENT, MARIADB_CLIENT):
+        code, out, error = _run_query(client, "SELECT VERSION()")
+        if code == 0:
+            return client, out
+        errors.append("%s client: %s" % (os.path.basename(client), error))
+    raise Refuse("cannot connect to the target server as root (%s)" % "; ".join(errors))
+
+
+def query(client, sql):
+    code, out, error = _run_query(client, sql)
+    if code != 0:
+        raise Refuse("cannot query the target server: %s" % error)
+    return out
+
+
+def table_counts(client, database):
+    """{schema: tables} for the dumped database, or for every user schema when it is unknown."""
+    if database:
+        where = "table_schema = %s" % rs.quote_literal(database)
+    else:
+        where = "table_schema NOT IN (%s)" % ", ".join(rs.quote_literal(s) for s in rs.SYSTEM_SCHEMAS)
+    out = query(client, "SELECT table_schema, COUNT(*) FROM information_schema.tables WHERE %s GROUP BY table_schema" % where)
+    counts = {}
+    for line in out.splitlines():
+        schema, _, count = line.rpartition("\t")
+        if schema:
+            counts[schema] = int(count)
+    return counts
+
+
+def check_target(head):
+    """Returns (client to replay with, dumped database name or None)."""
+    probe_client, target_text = connect()
+    target = rs.parse_version(target_text)
+    if target is None:
+        raise Refuse("cannot read the target server's version (%r)" % target_text)
+    dumped = rs.dump_server(head)
+    log("Target is %s; the dump was taken from %s" % (rs.label(target), rs.label(dumped) if dumped else "?"))
+    reason = rs.version_refusal(dumped, target)
+    if reason:
+        raise Refuse(reason)
+    client = MARIADB_CLIENT if target[0] == "mariadb" else MYSQL_CLIENT
+    if client != probe_client:
+        # the server's own client could not log in: say so before replaying with it
+        query(client, "SELECT 1")
+    database = rs.dump_database(head)
+    holding = ["%s (%d)" % (schema, count)
+               for schema, count in sorted(table_counts(client, database).items()) if count]
+    if holding:
+        if flag("RESTORE_ALLOW_NONEMPTY"):
+            log("Target already holds tables in %s; RESTORE_ALLOW_NONEMPTY=true" % ", ".join(holding))
+        else:
+            raise Refuse("the target already holds tables in %s. Restore into a new, empty database; "
+                         "RESTORE_ALLOW_NONEMPTY=true replays over it anyway." % ", ".join(holding))
+    return client, database
+
+
+def replay(store, key, client):
+    """Stream the dump through the client. Returns (exit status, stderr lines)."""
+    stderr_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(client_base(client), env=client_env(), stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=stderr_file)
+    inflate = zlib.decompressobj(wbits=31)
+    reader = store.open_read(key)
+    broken = False
+    try:
+        for block in iter(lambda: reader.read(CHUNK), b""):
+            data = inflate.decompress(block, CHUNK)
+            pending = inflate.unconsumed_tail
+            while True:
+                if data and not broken:
+                    try:
+                        proc.stdin.write(data)
+                    except BrokenPipeError:
+                        broken = True  # the client stopped reading: its exit status says why
+                if not pending or inflate.eof:
+                    break
+                data = inflate.decompress(pending, CHUNK)
+                pending = inflate.unconsumed_tail
+            if broken:
+                break
+        if not broken:
+            try:
+                proc.stdin.write(inflate.flush())
+            except BrokenPipeError:
+                broken = True
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        code = proc.wait()
+        try:
+            reader.close()
+        except StoreError:
+            if not broken:
+                raise
+    stderr_file.seek(0)
+    lines = stderr_file.read().decode(errors="replace").splitlines()
+    stderr_file.close()
+    return code, lines
+
+
+def main():
+    for name in ("MYSQL_HOST", "MYSQL_ROOT_PASSWORD", "BACKUP_PROVIDER"):
+        if not os.environ.get(name, "").strip():
+            raise Refuse("Missing %s" % name)
+    folder = restore_folder()
+    try:
+        store = Store.from_env()
+    except StoreError as exc:
+        raise Refuse(str(exc))
+
+    log("Restore into %s:%s" % (os.environ["MYSQL_HOST"], os.environ.get("MYSQL_PORT") or "3306"))
+    key, manifest = pick_dump(store, folder)
+    log("Dump: %s" % store.url(key))
+    try:
+        head = verify_dump(store, key, manifest)
+    except StoreError as exc:
+        raise Refuse("cannot read %s: %s" % (store.url(key), exc))
+    client, database = check_target(head)
+
+    log("Replaying the dump with %s (it stops at the first error)" % os.path.basename(client))
+    try:
+        code, lines = replay(store, key, client)
+    except StoreError as exc:
+        raise Refuse("reading %s failed during the replay; the target is partly restored: %s"
+                     % (store.url(key), exc))
+    errors = rs.error_lines(lines)
+    for line in errors[:ERROR_LINES_SHOWN]:
+        log("error: %s" % line)
+    if len(errors) > ERROR_LINES_SHOWN:
+        log("error: ... %d more" % (len(errors) - ERROR_LINES_SHOWN))
+    if code != 0 or errors:
+        raise Refuse("%s exited %d with %d error(s); the target is partly restored. "
+                     "Fix the cause and restore into a new, empty database."
+                     % (os.path.basename(client), code, len(errors)))
+
+    counts = table_counts(client, database)
+    log("User accounts and their passwords were left as the target has them (a dump holds none)")
+    log("RESTORE COMPLETE dump=%s database=%s tables=%d"
+        % (os.path.basename(key), database or ",".join(sorted(counts)), sum(counts.values())))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Refuse as exc:
+        print("RESTORE FAILED: %s" % exc, flush=True)
+        sys.exit(1)
+    except Exception as exc:  # unexpected state: fail loudly
+        print("RESTORE FAILED: UNEXPECTED: %s: %s" % (type(exc).__name__, exc), flush=True)
+        sys.exit(1)

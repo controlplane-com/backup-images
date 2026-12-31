@@ -96,7 +96,7 @@ class Store:
             env["AWS_SECRET_ACCESS_KEY"] = env["MINIO_SECRET_KEY"]
             env["AWS_DEFAULT_REGION"] = "us-east-1"
             # MinIO buckets are generally not reachable virtual-hosted style
-            cfg = tempfile.NamedTemporaryFile("w", prefix="pgbackup-aws-", suffix=".cfg", delete=False)
+            cfg = tempfile.NamedTemporaryFile("w", prefix="dbbackup-aws-", suffix=".cfg", delete=False)
             cfg.write("[default]\ns3 =\n    addressing_style = path\n")
             cfg.close()
             env["AWS_CONFIG_FILE"] = cfg.name

@@ -37,6 +37,8 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ${{ inputs.image }}
+          # the shared backup library (lib/); images that do not use it ignore it
+          build-contexts: lib=lib
           build-args: ${{ inputs.build_args }}
           push: true
           tags: ghcr.io/controlplane-com/backup-images/${{ inputs.image }}:${{ inputs.tag }}

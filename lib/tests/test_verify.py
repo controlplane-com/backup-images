@@ -7,9 +7,9 @@ import os
 import sys
 import unittest
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-from pgbackup import verify as v  # noqa: E402
+from dbbackup import verify as v  # noqa: E402
 
 MARKER = b"--\n-- PostgreSQL database cluster dump complete\n--\n\n"
 

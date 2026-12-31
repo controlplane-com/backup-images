@@ -1,8 +1,11 @@
-"""Pure helpers for the restore job: no network, no subprocess."""
+"""PostgreSQL-specific pure helpers for the restore job: no network, no subprocess.
+
+The engine-independent part (picking and checking the dump) is dbbackup.restorelib.
+"""
 
 import re
 
-from .retention import DUMP_RE, MANIFEST_SUFFIX, stamp_to_datetime
+from dbbackup.restorelib import check_manifest_for_restore, manifest_key, newest_first  # noqa: F401
 
 _VERSION_RE = re.compile(rb"^-- Dumped from database version (\d+)", re.M)
 _ALLOWED_ERROR_RE = re.compile(r'ERROR:\s+(role|database) "(?:[^"]|"")*" already exists')
@@ -85,26 +88,3 @@ def classify_errors(lines):
             continue
         (ignored if _ALLOWED_ERROR_RE.search(line) else fatal).append(line)
     return ignored, fatal
-
-
-def check_manifest_for_restore(manifest, dump_name):
-    """Minimal manifest check, any source. Returns a reason or None."""
-    if not isinstance(manifest, dict):
-        return "manifest is not a JSON object"
-    if manifest.get("complete") is not True:
-        return "manifest not complete"
-    if manifest.get("dump") != dump_name:
-        return "manifest names another dump (%r)" % (manifest.get("dump"),)
-    if type(manifest.get("size")) is not int or not isinstance(manifest.get("sha256"), str):
-        return "manifest has no size or sha256"
-    return None
-
-
-def newest_first(names):
-    """Dump names, newest first; names that are not dumps are left out."""
-    dumps = [n for n in names if DUMP_RE.match(n)]
-    return sorted(dumps, key=lambda n: stamp_to_datetime(DUMP_RE.match(n).group(1)), reverse=True)
-
-
-def manifest_key(dump_key):
-    return dump_key + MANIFEST_SUFFIX

@@ -15,11 +15,11 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+sys.path.insert(0, os.path.join(HERE, ".."))
 
-from pgbackup import retention as r  # noqa: E402
-from pgbackup.store import Store, StoreError  # noqa: E402
-from pgbackup.verify import compare_stored  # noqa: E402
+from dbbackup import retention as r  # noqa: E402
+from dbbackup.store import Store, StoreError  # noqa: E402
+from dbbackup.verify import compare_stored  # noqa: E402
 
 _loader = importlib.machinery.SourceFileLoader("backup_cleanup_v", os.path.join(HERE, "..", "bin", "backup-cleanup"))
 _spec = importlib.util.spec_from_loader("backup_cleanup_v", _loader)
