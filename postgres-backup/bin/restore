@@ -12,6 +12,9 @@ Environment:
   RESTORE_ALLOW_NONEMPTY "true": restore although the target already holds tables
   RESTORE_ALLOW_UNVERIFIED "true": restore a dump that has no manifest; it must
                          still be a complete gzip that ends with pg_dumpall's marker
+  RESTORE_KEEP_ROLES     comma-separated roles, besides PG_USER, that keep the
+                         password and attributes the target has (a replication role
+                         that the target's cluster manager owns)
 
 Steps: pick the dump; read it once in full and compare its size and sha256 with
 the manifest; refuse a target that holds tables; replay with psql; report.
@@ -183,10 +186,14 @@ def check_target(head):
     return databases
 
 
+def keep_roles():
+    return [r.strip() for r in os.environ.get("RESTORE_KEEP_ROLES", "").split(",") if r.strip()]
+
+
 def replay(store, key):
     """Stream the dump through psql. Returns (psql exit, stderr lines, role lines dropped)."""
     role = os.environ.get("PG_USER") or "root"
-    globals_filter = rs.GlobalsFilter(role)
+    globals_filter = rs.GlobalsFilter(role, keep_roles())
     stderr_file = tempfile.TemporaryFile()
     psql = subprocess.Popen(psql_base("postgres") + ["--quiet", "--output", os.devnull, "--file", "-"],
                             env=pg_env(), stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file)
@@ -272,7 +279,7 @@ def main():
     databases = [d for d in query(
         "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1").splitlines() if d]
     log("The password of role %s was left as the target has it (%d statement(s) for it skipped)"
-        % (os.environ.get("PG_USER") or "root", dropped))
+        % (", ".join([os.environ.get("PG_USER") or "root"] + keep_roles()), dropped))
     log("RESTORE COMPLETE dump=%s databases=%s ignoredErrors=%d"
         % (os.path.basename(key), ",".join(databases), len(ignored)))
     return 0
