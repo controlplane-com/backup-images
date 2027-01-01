@@ -72,14 +72,41 @@ def has_mongo_end_marker(tail):
     return tail.endswith(MONGO_ARCHIVE_TERMINATOR)
 
 
-END_MARKERS = {"postgres": has_end_marker, "mysql": has_mysql_end_marker, "mongo": has_mongo_end_marker}
+# redis: an RDB file starts with 'REDIS' and four digits (the RDB format version) and
+# ends with the end-of-file opcode and an 8-byte checksum, written only after every
+# database was dumped.
+RDB_MAGIC = b"REDIS"
+RDB_EOF_OPCODE = 0xFF
+RDB_CHECKSUM_BYTES = 8
+
+
+def rdb_version(head):
+    """The RDB format version in the first nine bytes, or None when they are not an RDB header."""
+    head = head or b""
+    if len(head) < 9 or not head.startswith(RDB_MAGIC) or not head[5:9].isdigit():
+        return None
+    return int(head[5:9])
+
+
+def has_rdb_end_marker(tail):
+    """True when the plaintext ends with the RDB end-of-file opcode and its checksum."""
+    return len(tail) > RDB_CHECKSUM_BYTES and tail[-1 - RDB_CHECKSUM_BYTES] == RDB_EOF_OPCODE
+
+
+END_MARKERS = {"postgres": has_end_marker, "mysql": has_mysql_end_marker, "mongo": has_mongo_end_marker,
+               "redis": has_rdb_end_marker}
+# Engines whose dump must also START in a known way: the check is part of `endMarker`.
+HEAD_CHECKS = {"redis": lambda head: rdb_version(head) is not None}
+# Engines whose dump header says something the manifest records (as `dumpInfo`).
+HEAD_INFO = {"redis": lambda head: {"rdbVersion": rdb_version(head)}}
 
 
 class StreamVerifier:
     """Feed it the uploaded bytes in order; finish() returns the digest dict."""
 
     def __init__(self, with_crc64nvme=None, engine=None):
-        self._has_end_marker = END_MARKERS[(engine or _engine.current()).name]
+        self._engine_name = (engine or _engine.current()).name
+        self._has_end_marker = END_MARKERS[self._engine_name]
         if with_crc64nvme is None:
             with_crc64nvme = crc64nvme_available()
         self.size = 0
@@ -118,7 +145,8 @@ class StreamVerifier:
     def finish(self):
         inflate_complete = self._inflate_error is None and self._inflate.eof
         md5 = self._md5.digest()
-        return {
+        head_ok = HEAD_CHECKS.get(self._engine_name, lambda head: True)(self.head)
+        digest = {
             "size": self.size,
             "sha256": self._sha256.hexdigest(),
             "md5": base64.b64encode(md5).decode(),
@@ -131,8 +159,11 @@ class StreamVerifier:
             "inflateComplete": inflate_complete,
             "inflateError": self._inflate_error,
             "plainSize": self.plain_size,
-            "endMarker": inflate_complete and self._has_end_marker(self._tail),
+            "endMarker": inflate_complete and head_ok and self._has_end_marker(self._tail),
         }
+        if self._engine_name in HEAD_INFO and digest["endMarker"]:
+            digest["dumpInfo"] = HEAD_INFO[self._engine_name](self.head)
+        return digest
 
 
 def compare_stored(provider, digest, stored):
@@ -172,8 +203,14 @@ def compare_stored(provider, digest, stored):
     return failures
 
 
-def build_manifest(*, dump, timestamp, finished_at, source, provider, digest, stored, dump_exit, image, engine=None):
-    return {
+def build_manifest(*, dump, timestamp, finished_at, source, provider, digest, stored, dump_exit, image, engine=None,
+                   dump_info=None):
+    """`dump_info`: what the engine knows about the dump's content (redis: the server it
+    was taken from and its key count). With the digest's own `dumpInfo` it becomes the
+    manifest's `dumpInfo`; a manifest of an engine that has neither carries no such key."""
+    info = dict(digest.get("dumpInfo") or {})
+    info.update(dump_info or {})
+    manifest = {
         "manifestVersion": 1,
         "complete": True,
         "dump": dump,
@@ -199,3 +236,6 @@ def build_manifest(*, dump, timestamp, finished_at, source, provider, digest, st
         },
         "image": image,
     }
+    if info:
+        manifest["dumpInfo"] = info
+    return manifest

@@ -38,10 +38,20 @@ def main():
     parser.add_argument("--source", required=True)
     parser.add_argument("--dump-exit", "--pg-dumpall-exit", dest="dump_exit", type=int, required=True,
                         help="exit status of the dump tool")
+    parser.add_argument("--dump-info", help="JSON object file: what the engine records about the dump's content")
     args = parser.parse_args()
 
     with open(args.digest) as fh:
         digest = json.load(fh)
+    dump_info = None
+    if args.dump_info:
+        try:
+            with open(args.dump_info) as fh:
+                dump_info = json.load(fh)
+        except (OSError, ValueError) as exc:
+            return fail("dump-info", "cannot read %s: %s" % (args.dump_info, exc))
+        if not isinstance(dump_info, dict):
+            return fail("dump-info", "%s is not a JSON object" % args.dump_info)
     if args.dump_exit != 0:
         return fail(_engine.current().tool, "exited %d" % args.dump_exit)
     if digest.get("gzipTest") != "ok":
@@ -79,6 +89,7 @@ def main():
         stored=stored,
         dump_exit=args.dump_exit,
         image=os.environ.get("CPLN_IMAGE") or None,
+        dump_info=dump_info,
     )
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
         json.dump(manifest, fh, indent=1, sort_keys=True)
