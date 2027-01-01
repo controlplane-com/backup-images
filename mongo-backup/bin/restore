@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""Restore a verified backup into a MongoDB server.
+
+Environment:
+  MONGO_HOST, MONGO_PORT, MONGO_USER, MONGO_PASSWORD, MONGO_RS, or MONGO_URI
+                         the target server (as for backup.sh)
+  BACKUP_PROVIDER        aws | gcp | minio | volume, with that provider's settings
+  BACKUP_PREFIX          folder the backup job writes to
+  RESTORE_DUMP           dump to restore: a file name in the folder, or folder/name.
+                         Default: the newest dump in the folder that has a manifest.
+  RESTORE_FROM           read from this folder instead of BACKUP_PREFIX (the dumps
+                         of another database on the same volume or bucket)
+  RESTORE_ALLOW_NONEMPTY "true": restore although the target already holds
+                         collections; each collection in the dump REPLACES the
+                         target's collection of the same name
+  RESTORE_ALLOW_UNVERIFIED "true": restore a dump that has no manifest; it must
+                         still be a complete gzip that ends with the archive's
+                         terminator
+
+A dump holds the server's databases with their indexes. The restore leaves the
+`admin` and `config` databases as the target has them: the target keeps its own
+users, roles and passwords, and users created on the source are not brought over.
+
+Steps: pick the dump; read it once in full and compare its size and sha256 with
+the manifest; refuse a target of an older release series, and a target that holds
+collections; replay with mongorestore; report.
+Exit 0 only when mongorestore finished with no failure. The last line is
+`RESTORE COMPLETE ...` or `RESTORE FAILED: ...`.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _p, _pkg in (("/usr/local/lib/dbbackup", "dbbackup"), (os.path.join(_HERE, "..", "..", "lib"), "dbbackup"),
+                 ("/usr/local/lib/mongobackup", "mongobackup"), (os.path.join(_HERE, "..", "lib"), "mongobackup")):
+    if os.path.isdir(os.path.join(_p, _pkg)) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from dbbackup.restorelib import Refuse, flag, log, pick_dump, restore_folder, verify_dump  # noqa: E402
+from dbbackup.store import Store, StoreError  # noqa: E402
+from mongobackup import conn as mc  # noqa: E402
+from mongobackup import restore as rs  # noqa: E402
+
+CHUNK = 1 << 20
+ERROR_LINES_SHOWN = 30
+
+
+def open_client(conn):
+    import pymongo  # imported here so the pure helpers and their tests do not need it
+
+    options = {"serverSelectionTimeoutMS": 15000, "connectTimeoutMS": 15000}
+    try:
+        if conn.uri:
+            client = pymongo.MongoClient(conn.uri, **options)
+        else:
+            client = pymongo.MongoClient(**mc.client_kwargs(conn), **options)
+        version = client.server_info()["version"]
+    except Exception as exc:  # pymongo raises several unrelated classes here
+        reason = (str(exc).splitlines() or [type(exc).__name__])[0]
+        raise Refuse("cannot connect to the target server %s: %s" % (conn.source, reason[:300]))
+    return client, version
+
+
+def holdings(client):
+    """{database: collections} for every database the restore would write to."""
+    held = {}
+    for name in client.list_database_names():
+        if name in rs.SYSTEM_DATABASES:
+            continue
+        collections = [c for c in client[name].list_collection_names() if not c.startswith("system.")]
+        if collections:
+            held[name] = len(collections)
+    return held
+
+
+def check_target(head, conn):
+    """Returns (client, True when existing collections are to be replaced)."""
+    if not rs.is_archive(head):
+        raise Refuse("the dump is not a mongodump archive (it does not start with the archive's magic number)")
+    client, target_text = open_client(conn)
+    target = rs.parse_version(target_text)
+    if target is None:
+        raise Refuse("cannot read the target server's version (%r)" % target_text)
+    dumped = rs.dump_server(head)
+    log("Target is %s; the dump was taken from %s with Database Tools %s"
+        % (rs.label(target), rs.label(dumped) if dumped else "?", rs.dump_tool(head) or "?"))
+    reason = rs.version_refusal(dumped, target)
+    if reason:
+        raise Refuse(reason)
+    try:
+        held = holdings(client)
+    except Exception as exc:
+        raise Refuse("cannot list the target's databases: %s" % (str(exc).splitlines() or ["?"])[0][:300])
+    if not held:
+        return client, False
+    text = ", ".join("%s (%d)" % item for item in sorted(held.items()))
+    if flag("RESTORE_ALLOW_NONEMPTY"):
+        log("Target already holds collections in %s; RESTORE_ALLOW_NONEMPTY=true: "
+            "collections in the dump replace the target's" % text)
+        return client, True
+    raise Refuse("the target already holds collections in %s. Restore into a new, empty database; "
+                 "RESTORE_ALLOW_NONEMPTY=true replaces the collections the dump holds." % text)
+
+
+def replay(store, key, command):
+    """Stream the stored dump into mongorestore. Returns (exit status, stderr lines)."""
+    stderr_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file)
+    reader = store.open_read(key)
+    broken = False
+    try:
+        for block in iter(lambda: reader.read(CHUNK), b""):
+            try:
+                proc.stdin.write(block)
+            except BrokenPipeError:
+                broken = True  # mongorestore stopped reading: its output says why
+                break
+    finally:
+        try:
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        code = proc.wait()
+        try:
+            reader.close()
+        except StoreError:
+            if not broken:
+                raise
+    stderr_file.seek(0)
+    lines = stderr_file.read().decode(errors="replace").splitlines()
+    stderr_file.close()
+    return code, lines
+
+
+def main():
+    if not os.environ.get("BACKUP_PROVIDER", "").strip():
+        raise Refuse("Missing BACKUP_PROVIDER")
+    try:
+        conn = mc.from_env(os.environ)
+    except ValueError as exc:
+        raise Refuse(str(exc))
+    folder = restore_folder()
+    try:
+        store = Store.from_env()
+    except StoreError as exc:
+        raise Refuse(str(exc))
+
+    log("Restore into %s" % conn.source)
+    key, manifest = pick_dump(store, folder)
+    log("Dump: %s" % store.url(key))
+    try:
+        head = verify_dump(store, key, manifest)
+    except StoreError as exc:
+        raise Refuse("cannot read %s: %s" % (store.url(key), exc))
+    client, replace = check_target(head, conn)
+
+    with tempfile.TemporaryDirectory() as private:
+        config = os.path.join(private, "tool.yaml")
+        mc.write_config(config, conn)
+        command = ["mongorestore", "--config", config] + conn.args + [
+            "--archive", "--gzip", "--stopOnError",
+            "--nsExclude", "admin.*", "--nsExclude", "config.*"]
+        if replace:
+            command.append("--drop")
+        log("Replaying the dump with mongorestore (it stops at the first error)")
+        try:
+            code, lines = replay(store, key, command)
+        except StoreError as exc:
+            raise Refuse("reading %s failed during the replay; the target is partly restored: %s"
+                         % (store.url(key), exc))
+
+    failures = rs.failure_lines(lines)
+    counts = rs.summary(lines)
+    for line in failures[:ERROR_LINES_SHOWN]:
+        log("error: %s" % line)
+    if len(failures) > ERROR_LINES_SHOWN:
+        log("error: ... %d more" % (len(failures) - ERROR_LINES_SHOWN))
+    if code != 0 or failures or counts is None or counts[1]:
+        if not failures:
+            for line in lines[-5:]:
+                log("mongorestore: %s" % line)
+        raise Refuse("mongorestore exited %d with %d failure line(s) and %s document(s) not restored; "
+                     "the target is partly restored. Fix the cause and restore into a new, empty database."
+                     % (code, len(failures), "?" if counts is None else counts[1]))
+
+    held = holdings(client)
+    log("Users, roles and passwords were left as the target has them (the admin database is not restored)")
+    log("RESTORE COMPLETE dump=%s databases=%s collections=%d documents=%d"
+        % (os.path.basename(key), ",".join(sorted(held)) or "-", sum(held.values()), counts[0]))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Refuse as exc:
+        print("RESTORE FAILED: %s" % exc, flush=True)
+        sys.exit(1)
+    except Exception as exc:  # unexpected state: fail loudly
+        print("RESTORE FAILED: UNEXPECTED: %s: %s" % (type(exc).__name__, exc), flush=True)
+        sys.exit(1)

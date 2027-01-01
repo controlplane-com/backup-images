@@ -11,7 +11,8 @@
 #
 # --tool is the dump tool's name in the log, --source the database host the manifest
 # records, --secret-env a variable (the database password) that only the dump command
-# sees. The dump is named <BACKUP_ENGINE's prefix>-<UTC stamp>.sql.gz.
+# sees. The dump is named <BACKUP_ENGINE's prefix>-<UTC stamp>.<its suffix> (sql.gz, or
+# archive.gz for mongo).
 #
 # BACKUP_PROVIDER=volume writes to the folder BACKUP_DIR/BACKUP_PREFIX instead of a
 # bucket: the dump is written as .<name>.partial and renamed once the stream
@@ -38,7 +39,7 @@ if [ -z "${TOOL}" ] || [ -z "${SOURCE}" ] || [ "$#" -eq 0 ]; then
   echo "usage: backup-stream --tool NAME --source HOST [--secret-env VAR]... -- <dump command>" >&2
   exit 2
 fi
-DUMP_PREFIX="$(python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/dbbackup"); from dbbackup import engine; print(engine.current().dump_prefix)')"
+read -r DUMP_PREFIX DUMP_SUFFIX <<< "$(python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/dbbackup"); from dbbackup import engine; e = engine.current(); print(e.dump_prefix, e.dump_suffix)')"
 
 # Validate backup variables
 : "${BACKUP_PROVIDER:?Missing BACKUP_PROVIDER (aws|gcp|minio|volume)}"
@@ -57,7 +58,7 @@ BACKUP_PREFIX="${BACKUP_PREFIX%/}"
 
 # One clock read: the filename stamp and the manifest timestamp are the same instant
 STARTED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-FILENAME="${DUMP_PREFIX}-${STARTED_AT//:/-}.sql.gz"
+FILENAME="${DUMP_PREFIX}-${STARTED_AT//:/-}.${DUMP_SUFFIX}"
 KEY="${BACKUP_PREFIX}/${FILENAME}"
 
 WORKDIR="$(mktemp -d)"

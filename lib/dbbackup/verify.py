@@ -2,7 +2,7 @@
 
 StreamVerifier sees exactly the bytes that are uploaded (the gzip stream) and
 computes their size, sha256, md5 and CRC64NVME, and inflates a copy to check that
-the SQL ends with the dump tool's end-of-dump marker. compare_stored() checks the
+the dump ends with the dump tool's end-of-dump marker. compare_stored() checks the
 stored object's metadata against those digests. build_manifest() writes the record
 that marks a dump as a verified backup.
 """
@@ -61,7 +61,18 @@ def has_mysql_end_marker(tail):
     return bool(lines) and lines[-1].startswith(b"-- Dump completed")
 
 
-END_MARKERS = {"postgres": has_end_marker, "mysql": has_mysql_end_marker}
+# mongodump --archive: the archive starts with this magic number and ends with a
+# 4-byte terminator, written only after every collection was dumped.
+MONGO_ARCHIVE_MAGIC = b"\x6d\xe2\x99\x81"
+MONGO_ARCHIVE_TERMINATOR = b"\xff\xff\xff\xff"
+
+
+def has_mongo_end_marker(tail):
+    """True when the archive ends with mongodump's terminator."""
+    return tail.endswith(MONGO_ARCHIVE_TERMINATOR)
+
+
+END_MARKERS = {"postgres": has_end_marker, "mysql": has_mysql_end_marker, "mongo": has_mongo_end_marker}
 
 
 class StreamVerifier:
@@ -78,7 +89,7 @@ class StreamVerifier:
         self._inflate = zlib.decompressobj(wbits=31)  # gzip container
         self._inflate_error = None
         self._tail = b""
-        self.head = b""  # first HEAD_BYTES of the SQL (carries the server version)
+        self.head = b""  # first HEAD_BYTES of the dump (carries the server version)
         self.plain_size = 0
 
     def _keep_tail(self, data):

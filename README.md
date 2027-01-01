@@ -11,7 +11,7 @@ Built images are published to the GitHub Container Registry under `ghcr.io/contr
 | Image | Base | Tool |
 |---|---|---|
 | `mysql-backup` | `debian:trixie-slim` | `mysqldump` (MySQL) and `mariadb-dump` (MariaDB) |
-| `mongo-backup` | `mongo:7-jammy` | `mongodump` |
+| `mongo-backup` | `debian:trixie-slim` | `mongodump` and `mongorestore` (MongoDB Database Tools) |
 | `postgres-backup` | `postgres:18` | `pg_dumpall` |
 | `redis-backup` | `redis:7-bookworm` | `redis-cli --rdb` |
 | `tidb-backup` | `debian:bookworm-slim` | TiDB BR |
@@ -23,7 +23,7 @@ Each image runs a single backup on container start and exits. They are intended 
 
 ### Image Versioning
 
-- **MySQL, MongoDB, Redis** — versioned independently of the database version, starting at `1.0` and incremented sequentially (e.g., `1.0`, `1.1`, `1.2`). `mysql-backup` 2.0.0 is the first on the shared library (new base image, both vendors' clients, verification, `minio` and `volume`, restore).
+- **MySQL, MongoDB, Redis** — versioned independently of the database version, starting at `1.0` and incremented sequentially (e.g., `1.0`, `1.1`, `1.2`). `mysql-backup` 2.0.0 is the first on the shared library (new base image, both vendors' clients, verification, `minio` and `volume`, restore). `mongo-backup` 9.0.0 is the first on the shared library too (Database Tools 100.20.1, which serve MongoDB through 9.0; verification, `minio` and `volume`, restore); `8.0.x` is the earlier script.
 - **PostgreSQL** — image versions are tied to the major PostgreSQL version. The minor version increments independently. For example, `17.1.0` targets `postgres:17` and `18.1.0` targets `postgres:18`.
 - **TiDB** — image versions match the TiDB release. For example, `8.5.3` corresponds to `pingcap/tidb:8.5.3`.
 - **YugabyteDB** — image versions match the YugabyteDB release without the build suffix. For example, `2025.2.9.1` is built `FROM yugabytedb/yugabyte:2025.2.9.1-b3` (`ysql_dumpall` must match the server release).
@@ -36,7 +36,7 @@ All images support backing up to either AWS S3 or Google Cloud Storage. The targ
 
 Cloud credentials must be available at runtime — either via workload identity (recommended) or by injecting the appropriate environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for AWS, or `GOOGLE_APPLICATION_CREDENTIALS` for GCP).
 
-`postgres-backup` and `mysql-backup` additionally support `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets, and `BACKUP_PROVIDER=volume` for a mounted folder (no bucket and no cloud credential). Both are built on the shared library in `lib/`: they verify each dump, write a manifest next to it, prune old backups and carry a `restore` entrypoint. See the PostgreSQL and MySQL sections below.
+`postgres-backup`, `mysql-backup` and `mongo-backup` additionally support `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets, and `BACKUP_PROVIDER=volume` for a mounted folder (no bucket and no cloud credential). The three are built on the shared library in `lib/`: they verify each dump, write a manifest next to it, prune old backups and carry a `restore` entrypoint. See the PostgreSQL, MySQL and MongoDB sections below.
 
 ---
 
@@ -83,9 +83,27 @@ It refuses a target of the other vendor, a target of an older release series tha
 | `MONGO_URI` | Full connection URI (takes precedence if set) |
 | `MONGO_HOST` | Database host (used if `MONGO_URI` is not set) |
 | `MONGO_PORT` | Database port (default: `27017`) |
-| `MONGO_USER` | Username |
-| `MONGO_PASSWORD` | Password |
+| `MONGO_USER` | Username (authenticated against the `admin` database) |
+| `MONGO_PASSWORD` | Password, used as it is: no escaping is needed |
+| `MONGO_RS` | Replica set name (optional); the backup then reads from a secondary when one is available |
 | `MONGO_DB` | Specific database to back up (optional — backs up all if omitted) |
+
+`mongo-backup` 9.x carries MongoDB Database Tools 100.20.1 (`MONGO_TOOLS_VERSION` in the Dockerfile), which serve every supported server series through 9.0. The password (or `MONGO_URI`) reaches the tools in a private options file, never on a command line.
+
+A backup is one `mongodump --archive` of the server: every database with its indexes, and the server's users and roles. The dump is a standard mongodump archive, gzip compressed, named `mongo-<UTC stamp>.archive.gz`; `mongorestore --archive --gzip` reads it.
+
+The providers (`aws`, `gcp`, `minio`, `volume`), the verification, the manifest, the retention variables (`RETENTION_*`, `backup-cleanup`, `RETENTION_INLINE`) and the volume variables (`BACKUP_DIR`, `BACKUP_VOLUME_CAPACITY_GIB`) are the ones described for PostgreSQL below. A complete dump ends with the archive's terminator instead of an SQL marker; the manifest records mongodump's exit status as `checks.dumpExit`.
+
+**Restore** — run the image with `/usr/local/bin/restore` as the command and the backup job's variables. It picks the newest dump that has a manifest (or `RESTORE_DUMP`), reads it in full and compares size and sha256 with the manifest, then replays it with `mongorestore`, which stops at the first error.
+
+| Variable | Description |
+|---|---|
+| `RESTORE_DUMP` | Dump to restore: a file name in the folder, or `folder/name`. Default: the newest verified dump |
+| `RESTORE_FROM` | Read this folder instead of `BACKUP_PREFIX` |
+| `RESTORE_ALLOW_UNVERIFIED` | `true`, together with `RESTORE_DUMP`, restores a dump that has no manifest; it must still be a complete archive |
+| `RESTORE_ALLOW_NONEMPTY` | `true` restores although the target already holds collections: each collection in the dump replaces the target's collection of the same name |
+
+It refuses a target of an older release series than the dump (`9.0` into `8.3`) and a target that already holds collections. The `admin` and `config` databases are not restored: the target keeps its own users, roles and passwords, and users created on the source are not brought over. The last log line is `RESTORE COMPLETE ...` or `RESTORE FAILED: ...`.
 
 ### PostgreSQL
 
@@ -182,13 +200,16 @@ For Redis **cluster mode**, the following are also required:
 
 ```
 backups/
-├── lib/                # shared backup library, copied into postgres-backup and mysql-backup
+├── lib/                # shared backup library, copied into postgres-backup, mysql-backup and mongo-backup
 │   ├── bin/            # backup-stream, backup-verify, backup-finalize, backup-cleanup
 │   ├── dbbackup/       # stores, verification, retention, restore helpers, per-engine settings
 │   └── tests/          # unit tests of the library
 ├── mongo-backup/
 │   ├── Dockerfile
-│   └── backup.sh
+│   ├── backup.sh       # runs mongodump --archive through backup-stream
+│   ├── bin/            # restore, mongo-conn (connection options and the private options file)
+│   ├── lib/mongobackup/ # MongoDB-specific connection and restore logic
+│   └── tests/          # unit tests + CI integration test
 ├── mysql-backup/
 │   ├── Dockerfile
 │   ├── backup.sh       # picks the vendor's dump client, then runs backup-stream
@@ -217,7 +238,7 @@ backups/
 
 ## Local Development
 
-Use the Makefile to build and push images locally. Set `REGISTRY`, `IMAGE`, and `TAG` as needed. The Makefile passes the shared library as a named build context (`--build-context lib=lib`); a plain `docker build postgres-backup/` or `mysql-backup/` fails without it.
+Use the Makefile to build and push images locally. Set `REGISTRY`, `IMAGE`, and `TAG` as needed. The Makefile passes the shared library as a named build context (`--build-context lib=lib`); a plain `docker build postgres-backup/`, `mysql-backup/` or `mongo-backup/` fails without it.
 
 ```bash
 # Build a single image
@@ -247,7 +268,7 @@ The image will be pushed to `ghcr.io/controlplane-com/backup-images/<image>:<tag
 
 ## Pull Request Test Images
 
-Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup` and `mysql-backup` the workflow also runs the unit tests and an integration test against a real server and an S3-compatible store (`mysql-backup`: MySQL 9, 8.4 and 8.0, MariaDB 11.8 and 10.11). A change under `lib/` rebuilds and tests both.
+Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup`, `mysql-backup` and `mongo-backup` the workflow also runs the unit tests and an integration test against a real server and an S3-compatible store (`mysql-backup`: MySQL 9, 8.4 and 8.0, MariaDB 11.8 and 10.11; `mongo-backup`: MongoDB 9.0, 8.3, 8.0 and 7.0). A change under `lib/` rebuilds and tests all three.
 
 ---
 
