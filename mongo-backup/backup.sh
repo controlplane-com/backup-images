@@ -1,43 +1,33 @@
 #!/usr/bin/env bash
+# Verified backup of a MongoDB server: `mongodump --archive` through the shared
+# backup-stream, which compresses, verifies and stores the dump and writes its
+# manifest (see /usr/local/bin/backup-stream for the providers and the volume shape).
+#
+# The dump holds every database (or the one named by MONGO_DB), their indexes, and
+# the users and roles of the server. It is a standard mongodump archive, gzip
+# compressed, named mongo-<UTC stamp>.archive.gz.
+#
+# Connection: MONGO_HOST [MONGO_PORT] [MONGO_USER MONGO_PASSWORD] [MONGO_RS], or
+# MONGO_URI (takes precedence). The password reaches mongodump in a private options
+# file, never on a command line.
 set -euo pipefail
 
-TIMESTAMP="$(date -u +"%Y-%m-%dT%H-%M-%SZ")"
-FILENAME="mongo-${TIMESTAMP}.archive.gz"
-DUMP_DIR="/tmp/mongodump-${TIMESTAMP}"
+echo "Starting MongoDB backup job"
 
-echo "[INFO] Starting MongoDB backup (${TIMESTAMP})"
+CONN_DIR="$(mktemp -d)"
+chmod 700 "${CONN_DIR}"
+trap 'rm -rf "${CONN_DIR}"' EXIT
 
-# Build the connection URI. If MONGO_URI is set, use it directly;
-# otherwise construct one from individual variables.
-if [ -n "${MONGO_URI:-}" ]; then
-  CONNECTION_URI="${MONGO_URI}"
-else
-  CONNECTION_URI="mongodb://${MONGO_USER:-}:${MONGO_PASSWORD:-}@${MONGO_HOST}:${MONGO_PORT:-27017}/?authSource=admin${MONGO_RS:+&replicaSet=${MONGO_RS}}&readPreference=secondaryPreferred"
-fi
+# line 1: the host the manifest records; the rest: mongodump's connection options
+CONN_TEXT="$(mongo-conn --config "${CONN_DIR}/tool.yaml")"
+mapfile -t CONN <<< "${CONN_TEXT}"
+SOURCE="${CONN[0]}"
+CONN=("${CONN[@]:1}")
 
-# Dump: use --archive for a single-file output, gzip compressed.
-mongodump \
-  --uri="${CONNECTION_URI}" \
-  ${MONGO_DB:+--db="${MONGO_DB}"} \
-  --archive="${DUMP_DIR}.archive" \
-  --gzip
+DB=()
+if [ -n "${MONGO_DB:-}" ]; then DB=(--db "${MONGO_DB}"); fi
 
-# Rename to timestamped filename for upload.
-mv "${DUMP_DIR}.archive" "/tmp/${FILENAME}"
-
-if [ "${BACKUP_PROVIDER}" = "gcp" ]; then
-  gsutil cp "/tmp/${FILENAME}" \
-    "gs://${BACKUP_BUCKET}/${BACKUP_PREFIX}/${FILENAME}"
-
-elif [ "${BACKUP_PROVIDER}" = "aws" ]; then
-  aws s3 cp "/tmp/${FILENAME}" \
-    "s3://${BACKUP_BUCKET}/${BACKUP_PREFIX}/${FILENAME}"
-
-else
-  echo "[ERROR] Unsupported BACKUP_PROVIDER: ${BACKUP_PROVIDER}"
-  exit 1
-fi
-
-rm -f "/tmp/${FILENAME}"
-
-echo "[INFO] Backup completed: ${FILENAME}"
+backup-stream --tool mongodump --source "${SOURCE}" \
+  --secret-env MONGO_PASSWORD --secret-env MONGO_URI -- \
+  mongodump --config "${CONN_DIR}/tool.yaml" "${CONN[@]}" \
+    --readPreference secondaryPreferred "${DB[@]}" --archive

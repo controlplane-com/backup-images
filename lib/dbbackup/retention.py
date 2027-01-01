@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import engine as _engine
 
-# <engine prefix>-<UTC stamp>.sql.gz, for the engine named by BACKUP_ENGINE
+# <engine prefix>-<UTC stamp>.<engine suffix>, for the engine named by BACKUP_ENGINE
 DUMP_RE = _engine.dump_re()
 MANIFEST_SUFFIX = ".manifest.json"
 MANIFEST_VERSION = 1

@@ -4,8 +4,9 @@ name: PR Test Image
 # (never a release tag: publish.yml stays the only source of those), then tests it.
 # postgres-backup builds one variant per Postgres major (postgres-backup/variants.json)
 # and runs its unit and integration tests; mysql-backup runs its unit tests and an
-# integration test per server in its matrix below. A change under lib/ (the shared
-# backup library both images copy) rebuilds and tests both.
+# integration test per server in its matrix below, and so does mongo-backup. A change
+# under lib/ (the shared backup library the three images copy) rebuilds and tests all
+# three.
 
 on:
   pull_request:
@@ -39,6 +40,7 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       postgres: ${{ steps.matrix.outputs.postgres }}
       mysql: ${{ steps.matrix.outputs.mysql }}
+      mongo: ${{ steps.matrix.outputs.mongo }}
       postgres_variants: ${{ steps.matrix.outputs.postgres_variants }}
     steps:
       - uses: actions/checkout@v4
@@ -55,10 +57,10 @@ jobs:
           set -euo pipefail
           changed="$(git diff --name-only "${BASE_SHA}...${HEAD_SHA}")"
           dirs="$(printf '%s\n' "${changed}" | awk -F/ 'NF > 1 && $1 !~ /^\./ {print $1}' | sort -u)"
-          # the workflow carries the integration tests, and lib/ is built into both images
+          # the workflow carries the integration tests, and lib/ is built into these images
           if printf '%s\n' "${changed}" | grep -qx '.github/workflows/pr-test-image.yml' \
             || printf '%s\n' "${dirs}" | grep -qx lib; then
-            dirs="$(printf '%s\npostgres-backup\nmysql-backup\n' "${dirs}" | sed '/^$/d' | sort -u)"
+            dirs="$(printf '%s\npostgres-backup\nmysql-backup\nmongo-backup\n' "${dirs}" | sed '/^$/d' | sort -u)"
           fi
           include='[]'
           for d in ${dirs}; do
@@ -86,6 +88,11 @@ jobs:
           else
             echo "mysql=false" >> "${GITHUB_OUTPUT}"
           fi
+          if printf '%s\n' "${dirs}" | grep -qx mongo-backup; then
+            echo "mongo=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "mongo=false" >> "${GITHUB_OUTPUT}"
+          fi
           echo "Images to build: ${include}"
 
       - name: Dockerfile default matches variants.json pg18
@@ -99,21 +106,22 @@ jobs:
 
   unit:
     needs: changes
-    if: needs.changes.outputs.postgres == 'true' || needs.changes.outputs.mysql == 'true'
+    if: needs.changes.outputs.postgres == 'true' || needs.changes.outputs.mysql == 'true' || needs.changes.outputs.mongo == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Shell syntax and shellcheck
         run: |
           scripts="lib/bin/backup-stream postgres-backup/backup.sh postgres-backup/tests/integration/run.sh
-            postgres-backup/tests/integration/fake-pg_dumpall mysql-backup/backup.sh mysql-backup/tests/integration/run.sh"
+            postgres-backup/tests/integration/fake-pg_dumpall mysql-backup/backup.sh mysql-backup/tests/integration/run.sh
+            mongo-backup/backup.sh mongo-backup/tests/integration/run.sh"
           # shellcheck disable=SC2086
           for s in ${scripts}; do bash -n "${s}"; done
           # shellcheck disable=SC2086
           shellcheck ${scripts}
       - name: Unit tests (runner python)
         run: |
-          for d in lib postgres-backup mysql-backup; do
+          for d in lib postgres-backup mysql-backup mongo-backup; do
             echo "== ${d}"
             (cd "${d}" && python3 -m unittest discover -s tests -v)
           done
@@ -201,6 +209,30 @@ jobs:
           docker run --rm -v "${PWD}:/src:ro" -w /src/mysql-backup -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 "${IMAGE}" \
             -m unittest discover -s tests -v
 
+      - name: Smoke test (mongo-backup)
+        if: matrix.image == 'mongo-backup'
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/${{ matrix.image }}:${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          docker pull -q "${IMAGE}"
+          run() { docker run --rm --entrypoint "$1" "${IMAGE}" "${@:2}"; }
+          want="$(sed -n 's/^ARG MONGO_TOOLS_VERSION=//p' mongo-backup/Dockerfile)"
+          run mongodump --version | tee /dev/stderr | grep -q "^mongodump version: ${want}$"
+          run mongorestore --version | tee /dev/stderr | grep -q "^mongorestore version: ${want}$"
+          run python3 -c 'import pymongo; print("pymongo", pymongo.version)'
+          run aws --version
+          run python3 -c 'from awscrt import checksums; print(checksums.crc64nvme(b"123456789") == 0xae8b14860a799888)' | tee /dev/stderr | grep -q 'True$'
+          run gcloud storage objects describe --help > /dev/null
+          run gsutil version
+          for b in backup.sh backup-stream backup-verify backup-finalize backup-cleanup restore mongo-conn; do
+            run test -x "/usr/local/bin/${b}"
+          done
+          [ "$(run printenv BACKUP_ENGINE)" = mongo ]
+          # unit tests inside the image (python as shipped)
+          docker run --rm -v "${PWD}:/src:ro" -w /src/mongo-backup -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 "${IMAGE}" \
+            -m unittest discover -s tests -v
+
   integration:
     needs: [changes, build]
     if: needs.changes.outputs.postgres == 'true'
@@ -262,3 +294,39 @@ jobs:
         run: |
           docker pull -q "${IMAGE}"
           bash mysql-backup/tests/integration/run.sh "${IMAGE}" "${SERVER}" ${OTHER:+"${OTHER}"}
+
+  integration-mongo:
+    needs: [changes, build]
+    if: needs.changes.outputs.mongo == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # server: the server backed up and restored; older: a server of an older
+          # release series, into which a restore must be refused; newer: a newer
+          # series, into which the dump must restore
+          - { server: "mongo:9.0.9", older: "mongo:8.3.18", newer: "" }
+          - { server: "mongo:8.3.18", older: "", newer: "mongo:9.0.9" }
+          - { server: "mongo:8.0", older: "", newer: "" }
+          - { server: "mongo:7.0", older: "", newer: "" }
+    name: integration mongo-backup (${{ matrix.server }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Integration test (servers + Silo)
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/mongo-backup:pr-${{ github.event.number }}
+          SERVER: ${{ matrix.server }}
+          OLDER_IMAGE: ${{ matrix.older }}
+          NEWER_IMAGE: ${{ matrix.newer }}
+        run: |
+          docker pull -q "${IMAGE}"
+          bash mongo-backup/tests/integration/run.sh "${IMAGE}" "${SERVER}"

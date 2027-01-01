@@ -53,7 +53,7 @@ class FakeStore:
         return self.objects[key][0]
 
     def delete(self, key):
-        if self.fail_delete == key:
+        if self.fail_delete is True or self.fail_delete == key:
             raise StoreError("boom")
         self.calls.append(key)
         self.objects.pop(key, None)
@@ -159,11 +159,15 @@ class TestCleanupFlow(unittest.TestCase):
         self.assertIn("REFUSING: LIST_ERROR", out)
 
     def test_delete_error_stops(self):
-        names = self.history(20)
-        self.store.fail_delete = PREFIX + "/" + names[-1]  # oldest is deleted first
+        self.history(20)
+        before = dict(self.store.objects)
+        # Every delete fails: which backup goes first depends on the weekday (the oldest
+        # one is kept when it is the only backup of its ISO week).
+        self.store.fail_delete = True
         rc, out = self.run_cleanup(RETENTION_DRY_RUN="false")
         self.assertEqual(rc, 1)
         self.assertEqual(self.store.calls, [])
+        self.assertEqual(self.store.objects, before)
 
     def test_orphan_manifests(self):
         self.history(10)

@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""Write the MongoDB tools' private options file and print their connection options.
+
+    mongo-conn --config FILE
+
+FILE receives the password (or the whole MONGO_URI): mongodump and mongorestore read
+it with --config, so no secret is on a command line. Line 1 of the output is the
+host to record as the backup's source; each further line is one command-line word.
+"""
+
+import argparse
+import os
+import sys
+
+for _p in ("/usr/local/lib/mongobackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "mongobackup")):
+        sys.path.insert(0, _p)
+        break
+
+from mongobackup import conn  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args()
+    try:
+        c = conn.from_env(os.environ)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    conn.write_config(args.config, c)
+    print("\n".join([c.source] + c.args))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

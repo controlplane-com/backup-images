@@ -5,7 +5,7 @@
 
 Copies stdin to stdout unchanged. In the same pass it computes size, sha256, md5
 and CRC64NVME of the bytes, feeds them to a `gzip -t` child, and inflates a copy to
-check that the SQL ends with the dump tool's end-of-dump marker. At EOF it writes the
+check that the dump ends with the dump tool's end-of-dump marker. At EOF it writes the
 digest as JSON to DIGEST and exits non-zero if `gzip -t` failed or the marker is
 missing, so `set -o pipefail` in the caller sees one exit status for every check.
 """
@@ -84,8 +84,8 @@ def main():
         )
         print("VERIFY FAILED: end-marker: %s" % detail, file=sys.stderr)
         failed = True
-    print("Stream: %d bytes gzip, %d bytes SQL, sha256 %s"
-          % (digest["size"], digest["plainSize"], digest["sha256"]), file=sys.stderr)
+    print("Stream: %d bytes gzip, %d bytes %s, sha256 %s"
+          % (digest["size"], digest["plainSize"], _engine.current().content, digest["sha256"]), file=sys.stderr)
     return 1 if failed else 0
 
 
