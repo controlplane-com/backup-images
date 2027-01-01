@@ -13,7 +13,7 @@ Built images are published to the GitHub Container Registry under `ghcr.io/contr
 | `mysql-backup` | `debian:trixie-slim` | `mysqldump` (MySQL) and `mariadb-dump` (MariaDB) |
 | `mongo-backup` | `debian:trixie-slim` | `mongodump` and `mongorestore` (MongoDB Database Tools) |
 | `postgres-backup` | `postgres:18` | `pg_dumpall` |
-| `redis-backup` | `redis:7-bookworm` | `redis-cli --rdb` |
+| `redis-backup` | `redis:8.12.2` | `redis-cli --rdb`; `redis-server` and `valkey-server` (restore) |
 | `tidb-backup` | `debian:bookworm-slim` | TiDB BR |
 | `yugabytedb-backup` | `yugabytedb/yugabyte` | `ysql_dumpall` |
 
@@ -23,7 +23,7 @@ Each image runs a single backup on container start and exits. They are intended 
 
 ### Image Versioning
 
-- **MySQL, MongoDB, Redis** — versioned independently of the database version, starting at `1.0` and incremented sequentially (e.g., `1.0`, `1.1`, `1.2`). `mysql-backup` 2.0.0 is the first on the shared library (new base image, both vendors' clients, verification, `minio` and `volume`, restore). `mongo-backup` 9.0.0 is the first on the shared library too (Database Tools 100.20.1, which serve MongoDB through 9.0; verification, `minio` and `volume`, restore); `8.0.x` is the earlier script.
+- **MySQL, MongoDB, Redis** — versioned independently of the database version, starting at `1.0` and incremented sequentially (e.g., `1.0`, `1.1`, `1.2`). `mysql-backup` 2.0.0 is the first on the shared library (new base image, both vendors' clients, verification, `minio` and `volume`, restore). `mongo-backup` 9.0.0 is the first on the shared library too (Database Tools 100.20.1, which serve MongoDB through 9.0; verification, `minio` and `volume`, restore); `8.0.x` is the earlier script. `redis-backup` 8.12.0 is the first on the shared library as well (verification, `minio` and `volume`, restore); its version follows the Redis release it is built on, which is the newest server series it restores into, and earlier versions are the earlier script.
 - **PostgreSQL** — image versions are tied to the major PostgreSQL version. The minor version increments independently. For example, `17.1.0` targets `postgres:17` and `18.1.0` targets `postgres:18`.
 - **TiDB** — image versions match the TiDB release. For example, `8.5.3` corresponds to `pingcap/tidb:8.5.3`.
 - **YugabyteDB** — image versions match the YugabyteDB release without the build suffix. For example, `2025.2.9.1` is built `FROM yugabytedb/yugabyte:2025.2.9.1-b3` (`ysql_dumpall` must match the server release).
@@ -36,7 +36,7 @@ All images support backing up to either AWS S3 or Google Cloud Storage. The targ
 
 Cloud credentials must be available at runtime — either via workload identity (recommended) or by injecting the appropriate environment variables (`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` for AWS, or `GOOGLE_APPLICATION_CREDENTIALS` for GCP).
 
-`postgres-backup`, `mysql-backup` and `mongo-backup` additionally support `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets, and `BACKUP_PROVIDER=volume` for a mounted folder (no bucket and no cloud credential). The three are built on the shared library in `lib/`: they verify each dump, write a manifest next to it, prune old backups and carry a `restore` entrypoint. See the PostgreSQL, MySQL and MongoDB sections below.
+`postgres-backup`, `mysql-backup`, `mongo-backup` and `redis-backup` additionally support `BACKUP_PROVIDER=minio` for self-hosted, S3-compatible MinIO targets, and `BACKUP_PROVIDER=volume` for a mounted folder (no bucket and no cloud credential). The four are built on the shared library in `lib/`: they verify each dump, write a manifest next to it, prune old backups and carry a `restore` entrypoint. See the PostgreSQL, MySQL, MongoDB and Redis sections below.
 
 ---
 
@@ -161,11 +161,35 @@ Exit codes: `0` for a completed run, a dry run, or a history shorter than `RETEN
 
 | Variable | Description |
 |---|---|
-| `REDIS_HOST` | Redis host |
-| `REDIS_PORT` | Redis port (default: `6379`) |
-| `REDIS_PASSWORD` | Password (optional) |
+| `REDIS_HOST` | Server host: a master or a replica |
+| `REDIS_PORT` | Server port (default: `6379`) |
+| `REDIS_PASSWORD` | Password (optional), used as it is: no escaping is needed |
 
-For Redis **cluster mode**, the following are also required:
+`redis-backup` 8.12.x serves Redis and Valkey, standalone or with Sentinel, from one image. It is built on `redis:8.12.2` (`REDIS_IMAGE_TAG` in the Dockerfile) and carries `valkey-server` 8.1.13 (`VALKEY_IMAGE_TAG`). The password reaches `redis-cli` in `REDISCLI_AUTH`, never on a command line.
+
+A backup is the server's RDB snapshot, taken with `redis-cli --rdb`: every database with its keys and their expiry times, and the function libraries. It holds no configuration, no users (ACL) and no passwords. The dump is a standard RDB file, gzip compressed, named `redis-<UTC stamp>.rdb.gz`; a server loads the decompressed file as its `dump.rdb`.
+
+The providers (`aws`, `gcp`, `minio`, `volume`), the verification, the manifest, the retention variables (`RETENTION_*`, `backup-cleanup`, `RETENTION_INLINE`) and the volume variables (`BACKUP_DIR`, `BACKUP_VOLUME_CAPACITY_GIB`) are the ones described for PostgreSQL below. A complete dump starts with the RDB header and ends with the RDB end-of-file opcode and checksum instead of an SQL marker; the manifest records `redis-cli`'s exit status as `checks.dumpExit` and, under `dumpInfo`, the RDB format version (`rdbVersion`), the source server (`serverName`: `redis` or `valkey`, `serverVersion`) and its key count when the backup started (`keys`). For `backup-cleanup`, `BACKUP_SOURCE` is the backup job's `REDIS_HOST`.
+
+**Restore** — run the image with `/usr/local/bin/restore` as the command and the backup job's variables. It picks the newest dump that has a manifest (or `RESTORE_DUMP`), reads it in full and compares size and sha256 with the manifest. A running server cannot load an RDB file, so the job loads the dump into a temporary server of its own (no network port, nothing saved) and copies every key to the target with `DUMP` and `RESTORE`, with its remaining time to live, and the function libraries with `FUNCTION RESTORE`. The target stays up and keeps its configuration, users and password; its replicas receive the keys by replication.
+
+| Variable | Description |
+|---|---|
+| `REDIS_SENTINEL_HOST` | Find the master through Sentinel instead of `REDIS_HOST`. Without it, `REDIS_HOST` must be the master |
+| `REDIS_SENTINEL_PORT` | Sentinel port (default: `26379`) |
+| `REDIS_SENTINEL_PASSWORD` | Sentinel's own password (optional) |
+| `REDIS_MASTER_NAME` | The master's name in Sentinel (default: `mymaster`) |
+| `RESTORE_DUMP` | Dump to restore: a file name in the folder, or `folder/name`. Default: the newest verified dump |
+| `RESTORE_FROM` | Read this folder instead of `BACKUP_PREFIX` |
+| `RESTORE_ALLOW_UNVERIFIED` | `true`, together with `RESTORE_DUMP`, restores a dump that has no manifest (history from older images); it must still be a complete RDB file |
+| `RESTORE_ALLOW_NONEMPTY` | `true` restores although the target already holds keys: each key in the dump replaces the target's key of the same name, and the target's other keys are kept |
+| `TMPDIR` | Where the decompressed dump is written until it is loaded (default: `/tmp`) |
+
+The restore job holds the whole dataset in memory, and needs disk for the decompressed dump: size the job for the dataset, not for the dump's compressed size. The temporary server is of the target's kind: `redis-server` with the modules of the Redis image (JSON, time series, probabilistic, search) for a Redis target, `valkey-server` for a Valkey target. Search indexes are not keys and are not copied: create them again on the target.
+
+It refuses a target that is not the master, a Redis Cluster node, and a target that already holds keys. It refuses a dump that the temporary server cannot load: a Redis dump into a Valkey target, or a dump from a newer release series than the image's server. It refuses a target older than the image's server (`8.12` into `7.4`), which does not read the copied keys' format; a Valkey dump restores into a Redis target. The last log line is `RESTORE COMPLETE ...` or `RESTORE FAILED: ...`.
+
+For Redis **cluster mode** (`cluster_enabled:1`) the image keeps the earlier backup: one `redis-<UTC stamp>-node-<i>.rdb.gz` per master, to `aws` or `gcp` only, with no verification, manifest, retention or restore. The following are also required:
 
 | Variable | Description |
 |---|---|
@@ -200,7 +224,7 @@ For Redis **cluster mode**, the following are also required:
 
 ```
 backups/
-├── lib/                # shared backup library, copied into postgres-backup, mysql-backup and mongo-backup
+├── lib/                # shared backup library, copied into postgres-backup, mysql-backup, mongo-backup and redis-backup
 │   ├── bin/            # backup-stream, backup-verify, backup-finalize, backup-cleanup
 │   ├── dbbackup/       # stores, verification, retention, restore helpers, per-engine settings
 │   └── tests/          # unit tests of the library
@@ -225,7 +249,10 @@ backups/
 │   └── variants.json   # Postgres base tag per major (PR test builds)
 ├── redis-backup/
 │   ├── Dockerfile
-│   └── backup.sh
+│   ├── backup.sh       # runs redis-cli --rdb through backup-stream (Redis Cluster: one dump per master)
+│   ├── bin/            # restore, redis-source (what the server is), redis-rdb-dump (the RDB stream)
+│   ├── lib/redisbackup/ # Redis- and Valkey-specific protocol client and restore logic
+│   └── tests/          # unit tests + CI integration test
 ├── tidb-backup/
 │   ├── Dockerfile
 │   └── backup.sh
@@ -238,7 +265,7 @@ backups/
 
 ## Local Development
 
-Use the Makefile to build and push images locally. Set `REGISTRY`, `IMAGE`, and `TAG` as needed. The Makefile passes the shared library as a named build context (`--build-context lib=lib`); a plain `docker build postgres-backup/`, `mysql-backup/` or `mongo-backup/` fails without it.
+Use the Makefile to build and push images locally. Set `REGISTRY`, `IMAGE`, and `TAG` as needed. The Makefile passes the shared library as a named build context (`--build-context lib=lib`); a plain `docker build postgres-backup/`, `mysql-backup/`, `mongo-backup/` or `redis-backup/` fails without it.
 
 ```bash
 # Build a single image
@@ -268,7 +295,7 @@ The image will be pushed to `ghcr.io/controlplane-com/backup-images/<image>:<tag
 
 ## Pull Request Test Images
 
-Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup`, `mysql-backup` and `mongo-backup` the workflow also runs the unit tests and an integration test against a real server and an S3-compatible store (`mysql-backup`: MySQL 9, 8.4 and 8.0, MariaDB 11.8 and 10.11; `mongo-backup`: MongoDB 9.0, 8.3, 8.0 and 7.0). A change under `lib/` rebuilds and tests all three.
+Every pull request from a branch of this repository builds each image it changes and pushes it as `<image>:pr-<number>` (`postgres-backup`: one tag per Postgres major, `pr-<number>-pg18` and `pr-<number>-pg19`, from `postgres-backup/variants.json`). These tags are for testing only; release tags come only from **Publish Image**. For `postgres-backup`, `mysql-backup`, `mongo-backup` and `redis-backup` the workflow also runs the unit tests and an integration test against a real server and an S3-compatible store (`mysql-backup`: MySQL 9, 8.4 and 8.0, MariaDB 11.8 and 10.11; `mongo-backup`: MongoDB 9.0, 8.3, 8.0 and 7.0; `redis-backup`: Redis 8.12 and Valkey 8.1). A change under `lib/` rebuilds and tests all four.
 
 ---
 

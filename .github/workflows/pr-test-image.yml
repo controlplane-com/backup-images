@@ -4,9 +4,9 @@ name: PR Test Image
 # (never a release tag: publish.yml stays the only source of those), then tests it.
 # postgres-backup builds one variant per Postgres major (postgres-backup/variants.json)
 # and runs its unit and integration tests; mysql-backup runs its unit tests and an
-# integration test per server in its matrix below, and so does mongo-backup. A change
-# under lib/ (the shared backup library the three images copy) rebuilds and tests all
-# three.
+# integration test per server in its matrix below, and so do mongo-backup and
+# redis-backup. A change under lib/ (the shared backup library the four images copy)
+# rebuilds and tests all four.
 
 on:
   pull_request:
@@ -41,6 +41,7 @@ jobs:
       postgres: ${{ steps.matrix.outputs.postgres }}
       mysql: ${{ steps.matrix.outputs.mysql }}
       mongo: ${{ steps.matrix.outputs.mongo }}
+      redis: ${{ steps.matrix.outputs.redis }}
       postgres_variants: ${{ steps.matrix.outputs.postgres_variants }}
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +61,7 @@ jobs:
           # the workflow carries the integration tests, and lib/ is built into these images
           if printf '%s\n' "${changed}" | grep -qx '.github/workflows/pr-test-image.yml' \
             || printf '%s\n' "${dirs}" | grep -qx lib; then
-            dirs="$(printf '%s\npostgres-backup\nmysql-backup\nmongo-backup\n' "${dirs}" | sed '/^$/d' | sort -u)"
+            dirs="$(printf '%s\npostgres-backup\nmysql-backup\nmongo-backup\nredis-backup\n' "${dirs}" | sed '/^$/d' | sort -u)"
           fi
           include='[]'
           for d in ${dirs}; do
@@ -93,6 +94,11 @@ jobs:
           else
             echo "mongo=false" >> "${GITHUB_OUTPUT}"
           fi
+          if printf '%s\n' "${dirs}" | grep -qx redis-backup; then
+            echo "redis=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "redis=false" >> "${GITHUB_OUTPUT}"
+          fi
           echo "Images to build: ${include}"
 
       - name: Dockerfile default matches variants.json pg18
@@ -106,7 +112,7 @@ jobs:
 
   unit:
     needs: changes
-    if: needs.changes.outputs.postgres == 'true' || needs.changes.outputs.mysql == 'true' || needs.changes.outputs.mongo == 'true'
+    if: needs.changes.outputs.postgres == 'true' || needs.changes.outputs.mysql == 'true' || needs.changes.outputs.mongo == 'true' || needs.changes.outputs.redis == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -114,14 +120,15 @@ jobs:
         run: |
           scripts="lib/bin/backup-stream postgres-backup/backup.sh postgres-backup/tests/integration/run.sh
             postgres-backup/tests/integration/fake-pg_dumpall mysql-backup/backup.sh mysql-backup/tests/integration/run.sh
-            mongo-backup/backup.sh mongo-backup/tests/integration/run.sh"
+            mongo-backup/backup.sh mongo-backup/tests/integration/run.sh
+            redis-backup/backup.sh redis-backup/tests/integration/run.sh"
           # shellcheck disable=SC2086
           for s in ${scripts}; do bash -n "${s}"; done
           # shellcheck disable=SC2086
           shellcheck ${scripts}
       - name: Unit tests (runner python)
         run: |
-          for d in lib postgres-backup mysql-backup mongo-backup; do
+          for d in lib postgres-backup mysql-backup mongo-backup redis-backup; do
             echo "== ${d}"
             (cd "${d}" && python3 -m unittest discover -s tests -v)
           done
@@ -233,6 +240,33 @@ jobs:
           docker run --rm -v "${PWD}:/src:ro" -w /src/mongo-backup -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 "${IMAGE}" \
             -m unittest discover -s tests -v
 
+      - name: Smoke test (redis-backup)
+        if: matrix.image == 'redis-backup'
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/${{ matrix.image }}:${{ matrix.tag }}
+        run: |
+          set -euo pipefail
+          docker pull -q "${IMAGE}"
+          run() { docker run --rm --entrypoint "$1" "${IMAGE}" "${@:2}"; }
+          want_redis="$(sed -n 's/^ARG REDIS_IMAGE_TAG=//p' redis-backup/Dockerfile)"
+          want_valkey="$(sed -n 's/^ARG VALKEY_IMAGE_TAG=//p' redis-backup/Dockerfile)"
+          run redis-cli --version | tee /dev/stderr | grep -q "^redis-cli ${want_redis}\b"
+          run redis-server --version | tee /dev/stderr | grep -q "^Redis server v=${want_redis} "
+          run redis-check-rdb --version | tee /dev/stderr | grep -q "^redis-check-rdb v=${want_redis} "
+          run valkey-server --version | tee /dev/stderr | grep -q "^Valkey server v=${want_valkey} "
+          run valkey-check-rdb --version | tee /dev/stderr | grep -q "^valkey-check-rdb v=${want_valkey} "
+          run aws --version
+          run python3 -c 'from awscrt import checksums; print(checksums.crc64nvme(b"123456789") == 0xae8b14860a799888)' | tee /dev/stderr | grep -q 'True$'
+          run gcloud storage objects describe --help > /dev/null
+          run gsutil version
+          for b in backup.sh backup-stream backup-verify backup-finalize backup-cleanup restore redis-source redis-rdb-dump; do
+            run test -x "/usr/local/bin/${b}"
+          done
+          [ "$(run printenv BACKUP_ENGINE)" = redis ]
+          # unit tests inside the image (python as shipped)
+          docker run --rm -v "${PWD}:/src:ro" -w /src/redis-backup -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 "${IMAGE}" \
+            -m unittest discover -s tests -v
+
   integration:
     needs: [changes, build]
     if: needs.changes.outputs.postgres == 'true'
@@ -330,3 +364,39 @@ jobs:
         run: |
           docker pull -q "${IMAGE}"
           bash mongo-backup/tests/integration/run.sh "${IMAGE}" "${SERVER}"
+
+  integration-redis:
+    needs: [changes, build]
+    if: needs.changes.outputs.redis == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # server: the server backed up and restored; other: a server of the other
+          # kind, into which the dump is restored too, with what must happen
+          # (other_expect); older: a server whose format is older than the image's
+          # own server, into which a restore must be refused
+          - { server: "redis:8.12.2", other: "valkey/valkey:8.1.13", other_expect: "refused", older: "redis:7.4" }
+          - { server: "valkey/valkey:8.1.13", other: "redis:8.12.2", other_expect: "restored", older: "" }
+    name: integration redis-backup (${{ matrix.server }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Integration test (servers + Silo)
+        env:
+          IMAGE: ${{ env.REGISTRY_PREFIX }}/redis-backup:pr-${{ github.event.number }}
+          SERVER: ${{ matrix.server }}
+          OTHER_IMAGE: ${{ matrix.other }}
+          OTHER_EXPECT: ${{ matrix.other_expect }}
+          OLDER_IMAGE: ${{ matrix.older }}
+        run: |
+          docker pull -q "${IMAGE}"
+          bash redis-backup/tests/integration/run.sh "${IMAGE}" "${SERVER}"
