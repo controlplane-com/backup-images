@@ -2,7 +2,7 @@
 
 The image sets BACKUP_ENGINE (postgres is the default, as before the library was
 shared). An engine names its dumps `<prefix>-<UTC stamp>.<suffix>` (`sql.gz` for the SQL
-engines, `archive.gz` for mongo), has a dump tool whose exit status the manifest
+engines, `archive.gz` for mongo, `rdb.gz` for redis), has a dump tool whose exit status the manifest
 records, and ends a complete dump with a marker (see verify.END_MARKERS). `content`
 is what the log calls the uncompressed dump.
 """
@@ -20,6 +20,8 @@ ENGINES = {
     "mysql": Engine("mysql", "mysql", "mysqldump", "dumpExit", "-- Dump completed"),
     "mongo": Engine("mongo", "mongo", "mongodump", "dumpExit", "the archive terminator",
                     "archive.gz", "archive"),
+    "redis": Engine("redis", "redis", "redis-cli", "dumpExit", "the RDB end-of-file opcode and checksum",
+                    "rdb.gz", "RDB"),
 }
 
 

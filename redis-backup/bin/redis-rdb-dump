@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""`redis-cli --rdb -` as a clean RDB stream on stdout.
+
+    redis-rdb-dump <redis-cli connection options>
+
+redis-cli writes the server's RDB to stdout as it arrives. When the server sends it
+diskless, the stream's 40-character end mark follows the RDB (redis-cli removes it
+only from a file). This passes the stream through and leaves the mark out, so the
+stored dump is a standard RDB file. Exits with redis-cli's status. The password
+reaches redis-cli in REDISCLI_AUTH, never on a command line.
+"""
+
+import os
+import subprocess
+import sys
+
+for _p in ("/usr/local/lib/redisbackup", os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib")):
+    if os.path.isdir(os.path.join(_p, "redisbackup")):
+        sys.path.insert(0, _p)
+        break
+
+from redisbackup import server  # noqa: E402
+
+CHUNK = 1 << 20
+HOLD = server.RDB_FOOTER_BYTES + server.EOF_MARK_BYTES
+
+
+def main():
+    proc = subprocess.Popen(["redis-cli", *sys.argv[1:], "--rdb", "-"], stdout=subprocess.PIPE)
+    out = sys.stdout.buffer
+    held = b""
+    try:
+        for block in iter(lambda: proc.stdout.read(CHUNK), b""):
+            held += block
+            if len(held) > HOLD:
+                out.write(held[:-HOLD])
+                held = held[-HOLD:]
+        cut = server.eof_mark_length(held)
+        out.write(held[:-cut] if cut else held)
+        out.flush()
+    except BrokenPipeError:
+        proc.kill()
+        proc.wait()
+        return 1
+    return proc.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

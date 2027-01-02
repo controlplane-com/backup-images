@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Restore a verified backup into a Redis or Valkey server (standalone or Sentinel).
+
+Environment:
+  REDIS_HOST, REDIS_PORT, REDIS_PASSWORD
+                         the target server (as for backup.sh); it must be the master
+  REDIS_SENTINEL_HOST    find the master through Sentinel instead of REDIS_HOST, with
+                         REDIS_SENTINEL_PORT (26379), REDIS_SENTINEL_PASSWORD and
+                         REDIS_MASTER_NAME (mymaster)
+  BACKUP_PROVIDER        aws | gcp | minio | volume, with that provider's settings
+  BACKUP_PREFIX          folder the backup job writes to
+  RESTORE_DUMP           dump to restore: a file name in the folder, or folder/name.
+                         Default: the newest dump in the folder that has a manifest.
+  RESTORE_FROM           read from this folder instead of BACKUP_PREFIX (the dumps
+                         of another server on the same volume or bucket)
+  RESTORE_ALLOW_NONEMPTY "true": restore although the target already holds keys;
+                         each key in the dump REPLACES the target's key of the same
+                         name, and the target's other keys are kept
+  RESTORE_ALLOW_UNVERIFIED "true": restore a dump that has no manifest; it must
+                         still be a complete gzip that holds a complete RDB file
+  TMPDIR                 where the decompressed dump is written for the restore
+                         (default /tmp)
+
+The dump is an RDB file, and a running server cannot load one. The job loads it
+into a temporary server of its own (no network port, nothing saved), then copies
+every key to the target with DUMP and RESTORE, with its remaining time to live, and
+the function libraries with FUNCTION DUMP and FUNCTION RESTORE. The target stays
+up, keeps its configuration, users and password, and its replicas receive the keys
+by replication. The job needs memory for the whole dataset and disk for the
+decompressed dump.
+
+Steps: find the master and refuse a replica or a Redis Cluster node; pick the dump;
+read it once in full and compare its size and sha256 with the manifest; refuse a
+target that holds keys; load the dump into the temporary server; copy; compare the
+key counts; report.
+Exit 0 only when every key was accepted. The last line is `RESTORE COMPLETE ...`
+or `RESTORE FAILED: ...`.
+"""
+
+import glob
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+for _p, _pkg in (("/usr/local/lib/dbbackup", "dbbackup"), (os.path.join(_HERE, "..", "..", "lib"), "dbbackup"),
+                 ("/usr/local/lib/redisbackup", "redisbackup"), (os.path.join(_HERE, "..", "lib"), "redisbackup")):
+    if os.path.isdir(os.path.join(_p, _pkg)) and _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from dbbackup.restorelib import Refuse, flag, log, pick_dump, restore_folder, verify_dump  # noqa: E402
+from dbbackup.store import Store, StoreError  # noqa: E402
+from dbbackup.verify import rdb_version  # noqa: E402
+from redisbackup import conn as rc  # noqa: E402
+from redisbackup import resp  # noqa: E402
+from redisbackup import server as sv  # noqa: E402
+
+CHUNK = 1 << 20
+SCAN_COUNT = 1000
+# keys per DUMP round: halved while a round's payloads exceed BATCH_BYTES_HIGH
+BATCH_KEYS_MAX = 500
+BATCH_BYTES_HIGH = 64 << 20
+BATCH_BYTES_LOW = 8 << 20
+MODULES_DIR = "/usr/local/lib/redis/modules"
+LOG_LINES_SHOWN = 8
+
+
+def reason(exc):
+    return (str(exc).splitlines() or [type(exc).__name__])[0][:300]
+
+
+def find_target():
+    """Returns (client on the master, its INFO, 'host:port')."""
+    try:
+        sentinel = rc.sentinel_from_env(os.environ)
+        direct = None if sentinel else rc.target_from_env(os.environ)
+    except ValueError as exc:
+        raise Refuse(str(exc))
+    password = os.environ.get("REDIS_PASSWORD") or None
+    if sentinel:
+        try:
+            client = rc.open_client(sentinel.host, sentinel.port, sentinel.password)
+            address = rc.master_address(client, sentinel.master)
+            client.close()
+        except (resp.ConnectionFailed, resp.ServerError, ValueError) as exc:
+            raise Refuse("cannot ask Sentinel %s:%d for the master: %s" % (sentinel.host, sentinel.port, reason(exc)))
+        if address is None:
+            raise Refuse("Sentinel %s:%d knows no master named %r (REDIS_MASTER_NAME)"
+                         % (sentinel.host, sentinel.port, sentinel.master))
+        host, port = address
+        log("Sentinel %s:%d names %s:%d as the master of %s" % (sentinel.host, sentinel.port, host, port, sentinel.master))
+    else:
+        host, port = direct.host, direct.port
+    where = "%s:%d" % (host, port)
+    try:
+        client = rc.open_client(host, port, password)
+        info = sv.parse_info(client.call("INFO"))
+    except (resp.ConnectionFailed, resp.ServerError) as exc:
+        raise Refuse("cannot connect to the target server %s: %s" % (where, reason(exc)))
+    if info.get("cluster_enabled") == "1":
+        raise Refuse("the target %s is a Redis Cluster node (cluster_enabled:1); this restore serves "
+                     "standalone and Sentinel deployments only" % where)
+    if info.get("role") != "master":
+        raise Refuse("the target %s is not a master (role:%s). Set REDIS_SENTINEL_HOST so that the master is "
+                     "found, or point REDIS_HOST at the master." % (where, info.get("role", "?")))
+    return client, info, where
+
+
+def check_empty(target):
+    """True when existing keys are to be replaced."""
+    try:
+        held = sv.keyspace(sv.parse_info(target.call("INFO", "keyspace")))
+    except (resp.ConnectionFailed, resp.ServerError) as exc:
+        raise Refuse("cannot read the target's keyspace: %s" % reason(exc))
+    if not held:
+        return False
+    if flag("RESTORE_ALLOW_NONEMPTY"):
+        log("Target already holds keys in %s; RESTORE_ALLOW_NONEMPTY=true: keys in the dump replace the "
+            "target's keys of the same name, the target's other keys are kept" % sv.held_text(held))
+        return True
+    raise Refuse("the target already holds keys in %s. Restore into a new, empty server; "
+                 "RESTORE_ALLOW_NONEMPTY=true replaces the keys the dump holds and keeps the others."
+                 % sv.held_text(held))
+
+
+def databases_of(target):
+    """How many databases the target has (16 when it does not say)."""
+    try:
+        reply = target.call("CONFIG", "GET", "databases")
+        return max(int(reply[1]), 1)
+    except (resp.ServerError, IndexError, TypeError, ValueError):
+        return 16
+
+
+def inflate(store, key, path):
+    """Write the decompressed dump to `path`. Returns its size."""
+    inflater = zlib.decompressobj(wbits=31)
+    size = 0
+    reader = store.open_read(key)
+    try:
+        with open(path, "wb") as out:
+            for block in iter(lambda: reader.read(CHUNK), b""):
+                data = inflater.decompress(block, CHUNK)
+                while True:
+                    out.write(data)
+                    size += len(data)
+                    if not inflater.unconsumed_tail:
+                        break
+                    data = inflater.decompress(inflater.unconsumed_tail, CHUNK)
+    except (OSError, zlib.error) as exc:
+        raise Refuse("cannot write the decompressed dump to %s: %s" % (path, reason(exc)))
+    finally:
+        reader.close()
+    return size
+
+
+class TempServer:
+    """A server of the target's kind that holds the dump: unix socket only, nothing saved."""
+
+    def __init__(self, binary, workdir, databases):
+        self.binary = binary
+        self.workdir = workdir
+        self.databases = databases
+        self.socket = os.path.join(workdir, "restore.sock")
+        self.log_path = os.path.join(workdir, "server.log")
+        self.proc = None
+        try:
+            text = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout
+        except OSError as exc:
+            raise Refuse("this image has no %s: %s" % (binary, exc))
+        self.label = "%s %s" % (binary, sv.tool_version(text))
+
+    def start(self):
+        command = [self.binary, "--port", "0", "--unixsocket", self.socket, "--unixsocketperm", "700",
+                   "--save", "", "--appendonly", "no", "--dir", self.workdir, "--dbfilename", "dump.rdb",
+                   "--databases", str(self.databases), "--daemonize", "no"]
+        if self.binary == "redis-server":
+            # the modules the Redis image loads: a dump may hold their data types
+            for module in sorted(glob.glob(os.path.join(MODULES_DIR, "*.so"))):
+                command += ["--loadmodule", module]
+        with open(self.log_path, "wb") as out:
+            self.proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                         cwd=self.workdir)
+
+    def log_text(self):
+        try:
+            with open(self.log_path, "rb") as fh:
+                return fh.read().decode(errors="replace")
+        except OSError:
+            return ""
+
+    def died(self, rdb, doing):
+        """The Refuse for a server that is no longer running."""
+        code = self.proc.returncode
+        text = self.log_text()
+        known = sv.load_refusal(text, rdb, self.label, self.databases)
+        if known:
+            return Refuse(known)
+        for line in text.splitlines()[-LOG_LINES_SHOWN:]:
+            log("%s: %s" % (self.binary, line))
+        if code is not None and code < 0:
+            return Refuse("the temporary %s was killed by signal %d while %s. The job holds the whole dataset "
+                          "in memory: give it more memory." % (self.label, -code, doing))
+        return Refuse("the temporary %s exited %s while %s" % (self.label, code, doing))
+
+    def wait_loaded(self, rdb):
+        """A client on the server once the dump is loaded."""
+        started = time.monotonic()
+        told = started
+        while True:
+            if self.proc.poll() is not None:
+                raise self.died(rdb, "it loaded the dump")
+            client = None
+            try:
+                client = resp.Client(path=self.socket, timeout=600)
+                info = sv.parse_info(client.call("INFO", "persistence"))
+                if info.get("loading") == "0" and info.get("async_loading", "0") == "0":
+                    return client
+            except (resp.ConnectionFailed, resp.ServerError):
+                pass
+            if client is not None:
+                client.close()
+            now = time.monotonic()
+            if now - told >= 30:
+                told = now
+                log("Loading the dump: %d s" % (now - started))
+            time.sleep(0.2)
+
+    def stop(self):
+        if self.proc is None or self.proc.poll() is not None:
+            return
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
+def copy_functions(temp, target, target_label, server_label):
+    """Returns the number of function libraries restored."""
+    try:
+        libraries = temp.call("FUNCTION", "LIST")
+    except resp.ServerError:
+        return 0  # a server without functions
+    if not libraries:
+        return 0
+    payload = temp.call("FUNCTION", "DUMP")
+    try:
+        target.call("FUNCTION", "RESTORE", payload, "REPLACE")
+    except resp.ServerError as exc:
+        text = str(exc)
+        if "unknown command" in text.lower():
+            log("The target has no FUNCTION command: %d function libraries in the dump are not restored" % len(libraries))
+            return 0
+        refusal = sv.restore_refusal(text, target_label, server_label)
+        raise Refuse(refusal or "the target refused the dump's function libraries: %s" % reason(exc))
+    return len(libraries)
+
+
+class Copier:
+    def __init__(self, temp, target, replace, target_label, server_label):
+        self.temp = temp
+        self.target = target
+        self.replace = replace
+        self.target_label = target_label
+        self.server_label = server_label
+        self.step = BATCH_KEYS_MAX
+        self.copied = {}      # db -> keys the target accepted
+        self.expiring = {}    # db -> those of them that have a time to live
+        self.repeated = 0
+        self.expired = 0
+
+    def _refused(self, db, key, exc):
+        refusal = sv.restore_refusal(str(exc), self.target_label, self.server_label)
+        if refusal:
+            if sum(self.copied.values()):
+                refusal += " The target is partly restored."
+            return Refuse(refusal)
+        return Refuse("the target refused key %r in db%d: %s. The target is partly restored."
+                      % (sv.key_text(key), db, reason(exc)))
+
+    def _round(self, db, keys):
+        """Copy `keys`. Returns the payload bytes of the round."""
+        replies = self.temp.pipeline([command for key in keys for command in (("DUMP", key), ("PTTL", key))])
+        commands, sent = [], []
+        size = 0
+        for index, key in enumerate(keys):
+            payload, ttl = replies[2 * index], replies[2 * index + 1]
+            if isinstance(payload, resp.ServerError):
+                raise Refuse("cannot read key %r in db%d from the loaded dump: %s" % (sv.key_text(key), db, payload))
+            if payload is None or not isinstance(ttl, int) or ttl == -2 or ttl == 0:
+                self.expired += 1  # its time to live ended after the dump was taken
+                continue
+            ttl = max(ttl, 0)  # -1: no time to live
+            size += len(payload)
+            commands.append(("RESTORE", key, ttl, payload, "REPLACE") if self.replace else ("RESTORE", key, ttl, payload))
+            sent.append((key, ttl, payload))
+        persistent = [key for key, ttl, _ in sent if ttl == 0]
+        if self.replace and persistent:
+            commands.append(("EXISTS", *persistent))
+        answers = self.target.pipeline(commands)
+        again = []
+        for (key, ttl, payload), answer in zip(sent, answers):
+            if isinstance(answer, resp.ServerError):
+                if not self.replace and str(answer).startswith("BUSYKEY"):
+                    again.append((key, ttl, payload))  # SCAN may return a key twice
+                    continue
+                raise self._refused(db, key, answer)
+            self.copied[db] = self.copied.get(db, 0) + 1
+            if ttl:
+                self.expiring[db] = self.expiring.get(db, 0) + 1
+        if self.replace and persistent and answers[-1] != len(persistent):
+            raise Refuse("db%d: the target holds %s of %d keys it just accepted; is another client writing to it? "
+                         "The target is partly restored." % (db, answers[-1], len(persistent)))
+        if again:
+            answers = self.target.pipeline([("RESTORE", key, ttl, payload, "REPLACE") for key, ttl, payload in again])
+            for (key, _, _), answer in zip(again, answers):
+                if isinstance(answer, resp.ServerError):
+                    raise self._refused(db, key, answer)
+            self.repeated += len(again)
+        return size
+
+    def copy_db(self, db):
+        self.temp.call("SELECT", db)
+        try:
+            self.target.call("SELECT", db)
+        except resp.ServerError as exc:
+            raise Refuse("the target has no db%d, which holds keys in the dump: %s" % (db, reason(exc)))
+        self.copied.setdefault(db, 0)
+        cursor = b"0"
+        while True:
+            cursor, keys = self.temp.call("SCAN", cursor, "COUNT", SCAN_COUNT)
+            keys = list(dict.fromkeys(keys))
+            while keys:
+                batch, keys = keys[:self.step], keys[self.step:]
+                size = self._round(db, batch)
+                if size > BATCH_BYTES_HIGH and self.step > 1:
+                    self.step = max(1, self.step // 2)
+                elif size < BATCH_BYTES_LOW and self.step < BATCH_KEYS_MAX:
+                    self.step = min(BATCH_KEYS_MAX, self.step * 2)
+            if cursor == b"0":
+                break
+
+    def check_counts(self):
+        """Compare what the target holds with what was copied (keys with a time to live may have ended)."""
+        for db in sorted(self.copied):
+            self.target.call("SELECT", db)
+            held = self.target.call("DBSIZE")
+            copied, expiring = self.copied[db], self.expiring.get(db, 0)
+            if self.replace:
+                ok = held >= copied - expiring
+            else:
+                ok = copied - expiring <= held <= copied
+            if not ok:
+                raise Refuse("db%d: %d keys were copied (%d with a time to live) and the target holds %d; is "
+                             "another client writing to it? The target is partly restored."
+                             % (db, copied, expiring, held))
+
+
+def main():
+    if not os.environ.get("BACKUP_PROVIDER", "").strip():
+        raise Refuse("Missing BACKUP_PROVIDER")
+    folder = restore_folder()
+    try:
+        store = Store.from_env()
+    except StoreError as exc:
+        raise Refuse(str(exc))
+
+    target, info, where = find_target()
+    ident = sv.identity(info)
+    target_label = sv.label(ident)
+    log("Restore into %s (%s)" % (where, target_label))
+    key, manifest = pick_dump(store, folder)
+    log("Dump: %s" % store.url(key))
+    try:
+        head = verify_dump(store, key, manifest)
+    except StoreError as exc:
+        raise Refuse("cannot read %s: %s" % (store.url(key), exc))
+    rdb = rdb_version(head)
+    if rdb is None:
+        raise Refuse("the dump is not an RDB file (it does not start with REDIS and a format version)")
+    source = (manifest or {}).get("dumpInfo") or {}
+    compressed = (manifest or {}).get("size")
+    log("The dump is RDB format version %d%s%s" % (
+        rdb,
+        ", taken from %s %s with %s keys" % (source.get("serverName", "?"), source.get("serverVersion", "?"),
+                                              source.get("keys", "?")) if source else "",
+        ", %d bytes compressed" % compressed if compressed is not None else ""))
+    replace = check_empty(target)
+
+    workdir = tempfile.mkdtemp(prefix="redis-restore-")
+    temp_server = TempServer(sv.server_binary(ident), workdir, databases_of(target))
+    temp = None
+    try:
+        log("Loading the dump into a temporary %s in this job: the job needs memory for the whole dataset"
+            % temp_server.label)
+        try:
+            plain = inflate(store, key, os.path.join(workdir, "dump.rdb"))
+        except StoreError as exc:
+            raise Refuse("cannot read %s: %s" % (store.url(key), exc))
+        log("Decompressed dump: %d bytes" % plain)
+        try:
+            temp_server.start()
+        except OSError as exc:
+            raise Refuse("cannot start %s: %s" % (temp_server.binary, exc))
+        temp = temp_server.wait_loaded(rdb)
+        try:
+            os.unlink(os.path.join(workdir, "dump.rdb"))  # loaded: the disk space is free again
+        except OSError:
+            pass
+        held = sv.keyspace(sv.parse_info(temp.call("INFO", "keyspace")))
+        log("Loaded: %d keys in %s" % (sum(held.values()), sv.held_text(held) or "no database"))
+
+        copier = Copier(temp, target, replace, target_label, temp_server.label)
+        started = time.monotonic()
+        try:
+            functions = copy_functions(temp, target, target_label, temp_server.label)
+            for db in sorted(held):
+                copier.copy_db(db)
+            copier.check_counts()
+        except resp.ConnectionFailed as exc:
+            if temp_server.proc.poll() is not None:
+                raise temp_server.died(rdb, "the keys were copied; the target is partly restored")
+            raise Refuse("%s. The target is partly restored." % reason(exc))
+        except resp.ServerError as exc:
+            raise Refuse("unexpected reply during the copy: %s. The target is partly restored." % reason(exc))
+        seconds = max(time.monotonic() - started, 0.001)
+    finally:
+        if temp is not None:
+            temp.close()
+        temp_server.stop()
+        shutil.rmtree(workdir, ignore_errors=True)
+        target.close()
+
+    keys = sum(copier.copied.values())
+    log("Copied %d keys in %.1f s (%d keys per second)" % (keys, seconds, keys / seconds))
+    if copier.expired:
+        log("%d keys were left out: their time to live ended after the dump was taken" % copier.expired)
+    if copier.repeated:
+        log("%d keys were sent twice (the scan returned them twice, or they appeared on the target "
+            "during the restore)" % copier.repeated)
+    log("The target's configuration, users and password were left as they are")
+    log("RESTORE COMPLETE dump=%s keys=%d dbs=%s functions=%d"
+        % (os.path.basename(key), keys, ",".join(str(db) for db in sorted(copier.copied)) or "-", functions))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Refuse as exc:
+        print("RESTORE FAILED: %s" % exc, flush=True)
+        sys.exit(1)
+    except Exception as exc:  # unexpected state: fail loudly
+        print("RESTORE FAILED: UNEXPECTED: %s: %s" % (type(exc).__name__, exc), flush=True)
+        sys.exit(1)

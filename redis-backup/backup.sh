@@ -1,115 +1,102 @@
 #!/usr/bin/env bash
+# Verified backup of a Redis or Valkey server: `redis-cli --rdb` through the shared
+# backup-stream, which compresses, verifies and stores the dump and writes its
+# manifest (see /usr/local/bin/backup-stream for the providers and the volume shape).
+#
+# The dump is the server's RDB snapshot: every database with its keys and their
+# expiry times, and the function libraries. It is a standard RDB file, gzip
+# compressed, named redis-<UTC stamp>.rdb.gz. The server at REDIS_HOST may be a
+# master or a replica.
+#
+# Connection: REDIS_HOST [REDIS_PORT] [REDIS_PASSWORD]. The password reaches
+# redis-cli in REDISCLI_AUTH, never on a command line.
+#
+# A Redis Cluster node (cluster_enabled:1) is backed up by the earlier per-master
+# path at the end of this file: one redis-<stamp>-node-<i>.rdb.gz per master, to aws
+# or gcp, with no verification, manifest or retention.
 set -euo pipefail
 
-REDIS_HOST="${REDIS_HOST}"
+echo "Starting Redis backup job"
+
+: "${REDIS_HOST:?Missing REDIS_HOST}"
 REDIS_PORT="${REDIS_PORT:-6379}"
-REDIS_PASSWORD="${REDIS_PASSWORD:-}"
-NUM_PRIMARIES="${NUM_PRIMARIES:-}"
-REDIS_WORKLOAD_NAME="${REDIS_WORKLOAD_NAME:-}"
-CPLN_GVC="${CPLN_GVC:-}"
-CPLN_LOCATION="${CPLN_LOCATION:-}"
-
-TIMESTAMP="$(date -u +"%Y-%m-%dT%H-%M-%SZ")"
-
-echo "[INFO] Starting Redis backup (${TIMESTAMP})"
-
-AUTH_ARGS=()
-if [ -n "${REDIS_PASSWORD}" ]; then
-  AUTH_ARGS=(--pass "${REDIS_PASSWORD}")
+export REDIS_PORT
+if [ -n "${REDIS_PASSWORD:-}" ]; then
+  export REDISCLI_AUTH="${REDIS_PASSWORD}"
 fi
 
-upload() {
-  local src="$1"
-  local dest_filename="$2"
-  if [ "${BACKUP_PROVIDER}" = "gcp" ]; then
-    gsutil cp "${src}" "gs://${BACKUP_BUCKET}/${BACKUP_PREFIX}/${dest_filename}"
-  elif [ "${BACKUP_PROVIDER}" = "aws" ]; then
-    aws s3 cp "${src}" "s3://${BACKUP_BUCKET}/${BACKUP_PREFIX}/${dest_filename}"
-  else
-    echo "[ERROR] Unsupported BACKUP_PROVIDER: ${BACKUP_PROVIDER}"
+INFO_DIR="$(mktemp -d)"
+trap 'rm -rf "${INFO_DIR}"' EXIT
+
+cluster_backup() {
+  local provider timestamp location total_nodes backed_up i node_host role filename
+  provider="$(echo "${BACKUP_PROVIDER:-}" | tr '[:upper:]' '[:lower:]')"
+  case "${provider}" in
+    aws|gcp) ;;
+    *) echo "[ERROR] Unsupported BACKUP_PROVIDER for a Redis Cluster: ${BACKUP_PROVIDER:-} (aws|gcp)" >&2; exit 1 ;;
+  esac
+  : "${BACKUP_BUCKET:?Missing BACKUP_BUCKET}"
+  : "${BACKUP_PREFIX:?Missing BACKUP_PREFIX}"
+  if [ -z "${NUM_PRIMARIES:-}" ]; then
+    echo "[ERROR] NUM_PRIMARIES must be set for cluster mode" >&2
     exit 1
   fi
-}
-
-echo "[DEBUG] CLUSTER INFO raw output:"
-redis-cli \
-  -h "${REDIS_HOST}" \
-  -p "${REDIS_PORT}" \
-  "${AUTH_ARGS[@]}" \
-  CLUSTER INFO || true
-
-CLUSTER_SLOTS=$(redis-cli \
-  -h "${REDIS_HOST}" \
-  -p "${REDIS_PORT}" \
-  "${AUTH_ARGS[@]}" \
-  CLUSTER INFO 2>/dev/null \
-  | grep "^cluster_slots_assigned:" | tr -d '[:space:]' | cut -d: -f2 || echo "0")
-
-echo "[DEBUG] CLUSTER_SLOTS=${CLUSTER_SLOTS}"
-
-if [ "${CLUSTER_SLOTS:-0}" -gt 0 ]; then
-  echo "[INFO] Cluster mode detected — backing up all master nodes"
-
-  if [ -z "${NUM_PRIMARIES}" ]; then
-    echo "[ERROR] NUM_PRIMARIES must be set for cluster mode"
+  if [ -z "${REDIS_WORKLOAD_NAME:-}" ] || [ -z "${CPLN_GVC:-}" ] || [ -z "${CPLN_LOCATION:-}" ]; then
+    echo "[ERROR] REDIS_WORKLOAD_NAME, CPLN_GVC, and CPLN_LOCATION must be set for cluster mode" >&2
     exit 1
   fi
 
-  if [ -z "${REDIS_WORKLOAD_NAME}" ] || [ -z "${CPLN_GVC}" ] || [ -z "${CPLN_LOCATION}" ]; then
-    echo "[ERROR] REDIS_WORKLOAD_NAME, CPLN_GVC, and CPLN_LOCATION must be set for cluster mode"
-    exit 1
-  fi
+  upload() {  # file name
+    if [ "${provider}" = "gcp" ]; then
+      gsutil cp "$1" "gs://${BACKUP_BUCKET}/${BACKUP_PREFIX}/$2"
+    else
+      aws s3 cp "$1" "s3://${BACKUP_BUCKET}/${BACKUP_PREFIX}/$2"
+    fi
+  }
 
-  LOCATION="${CPLN_LOCATION##*/}"
-  TOTAL_NODES=$(( NUM_PRIMARIES * 2 ))
-  BACKED_UP=0
+  timestamp="$(date -u +"%Y-%m-%dT%H-%M-%SZ")"
+  location="${CPLN_LOCATION##*/}"
+  total_nodes=$(( NUM_PRIMARIES * 2 ))
+  backed_up=0
 
-  echo "[INFO] Scanning ${TOTAL_NODES} nodes for masters (pattern: replica-{0..$(( TOTAL_NODES - 1 ))}.${REDIS_WORKLOAD_NAME}.${LOCATION}.${CPLN_GVC}.cpln.local)"
+  echo "[INFO] Cluster mode detected — backing up all master nodes (${timestamp})"
+  echo "[INFO] Scanning ${total_nodes} nodes for masters (pattern: replica-{0..$(( total_nodes - 1 ))}.${REDIS_WORKLOAD_NAME}.${location}.${CPLN_GVC}.cpln.local)"
 
-  for i in $(seq 0 $(( TOTAL_NODES - 1 ))); do
-    NODE_HOST="replica-${i}.${REDIS_WORKLOAD_NAME}.${LOCATION}.${CPLN_GVC}.cpln.local"
+  for i in $(seq 0 $(( total_nodes - 1 ))); do
+    node_host="replica-${i}.${REDIS_WORKLOAD_NAME}.${location}.${CPLN_GVC}.cpln.local"
 
-    ROLE=$(redis-cli \
-      -h "${NODE_HOST}" \
-      -p "${REDIS_PORT}" \
-      "${AUTH_ARGS[@]}" \
-      INFO replication 2>/dev/null \
+    role=$(redis-cli -h "${node_host}" -p "${REDIS_PORT}" INFO replication 2>/dev/null \
       | grep "^role:" | tr -d '[:space:]' | cut -d: -f2 || echo "unknown")
 
-    if [ "${ROLE}" != "master" ]; then
-      echo "[INFO] Node ${i} is ${ROLE}, skipping"
+    if [ "${role}" != "master" ]; then
+      echo "[INFO] Node ${i} is ${role}, skipping"
       continue
     fi
 
-    FILENAME="redis-${TIMESTAMP}-node-${i}.rdb.gz"
-    echo "[INFO] Dumping master node ${i}: ${NODE_HOST}:${REDIS_PORT}"
+    filename="redis-${timestamp}-node-${i}.rdb.gz"
+    echo "[INFO] Dumping master node ${i}: ${node_host}:${REDIS_PORT}"
 
-    redis-cli \
-      -h "${NODE_HOST}" \
-      -p "${REDIS_PORT}" \
-      "${AUTH_ARGS[@]}" \
-      --rdb "/tmp/dump-${i}.rdb"
-
-    gzip "/tmp/dump-${i}.rdb"
-    upload "/tmp/dump-${i}.rdb.gz" "${FILENAME}"
-    echo "[INFO] Backup completed: ${FILENAME}"
-    BACKED_UP=$(( BACKED_UP + 1 ))
+    redis-cli -h "${node_host}" -p "${REDIS_PORT}" --rdb "${INFO_DIR}/dump-${i}.rdb"
+    gzip "${INFO_DIR}/dump-${i}.rdb"
+    upload "${INFO_DIR}/dump-${i}.rdb.gz" "${filename}"
+    rm -f "${INFO_DIR}/dump-${i}.rdb.gz"
+    echo "[INFO] Backup completed: ${filename}"
+    backed_up=$(( backed_up + 1 ))
   done
 
-  echo "[INFO] Cluster backup complete — ${BACKED_UP}/${NUM_PRIMARIES} master nodes backed up"
+  echo "[INFO] Cluster backup complete — ${backed_up}/${NUM_PRIMARIES} master nodes backed up"
+}
 
-else
-  echo "[INFO] Standalone mode — backing up single node"
-  FILENAME="redis-${TIMESTAMP}.rdb.gz"
+# `standalone`, or `cluster` for a Redis Cluster node; writes what the manifest
+# records about the source (its kind, version and key count)
+MODE="$(redis-source --dump-info "${INFO_DIR}/dump-info.json")"
 
-  redis-cli \
-    -h "${REDIS_HOST}" \
-    -p "${REDIS_PORT}" \
-    "${AUTH_ARGS[@]}" \
-    --rdb /tmp/dump.rdb
-
-  gzip /tmp/dump.rdb
-  mv /tmp/dump.rdb.gz "/tmp/${FILENAME}"
-  upload "/tmp/${FILENAME}" "${FILENAME}"
-  echo "[INFO] Backup completed: ${FILENAME}"
+if [ "${MODE}" = "cluster" ]; then
+  cluster_backup
+  exit 0
 fi
+
+backup-stream --tool redis-cli --source "${REDIS_HOST}" \
+  --secret-env REDIS_PASSWORD --secret-env REDISCLI_AUTH \
+  --dump-info "${INFO_DIR}/dump-info.json" -- \
+  redis-rdb-dump -h "${REDIS_HOST}" -p "${REDIS_PORT}"

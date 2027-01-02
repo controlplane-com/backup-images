@@ -2,7 +2,7 @@
 # The engine-independent half of a verified backup. An engine's backup.sh checks its
 # own variables and then runs:
 #
-#   backup-stream --tool NAME --source HOST [--secret-env VAR]... -- <dump command>
+#   backup-stream --tool NAME --source HOST [--secret-env VAR]... [--dump-info FILE] -- <dump command>
 #
 #   <dump command> | gzip -c | backup-verify | upload   (one pass, nothing on local disk)
 # then backup-finalize reads the stored object's metadata, compares it with the
@@ -11,8 +11,9 @@
 #
 # --tool is the dump tool's name in the log, --source the database host the manifest
 # records, --secret-env a variable (the database password) that only the dump command
-# sees. The dump is named <BACKUP_ENGINE's prefix>-<UTC stamp>.<its suffix> (sql.gz, or
-# archive.gz for mongo).
+# sees, --dump-info a JSON object file the manifest records as `dumpInfo` (what the
+# engine knows about the dump's content). The dump is named <BACKUP_ENGINE's prefix>-<UTC
+# stamp>.<its suffix> (sql.gz, archive.gz for mongo, rdb.gz for redis).
 #
 # BACKUP_PROVIDER=volume writes to the folder BACKUP_DIR/BACKUP_PREFIX instead of a
 # bucket: the dump is written as .<name>.partial and renamed once the stream
@@ -26,17 +27,19 @@ export HOME="${HOME:-/tmp}"
 TOOL=""
 SOURCE=""
 SECRET_ENVS=()
+DUMP_INFO=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --tool) TOOL="$2"; shift 2 ;;
     --source) SOURCE="$2"; shift 2 ;;
     --secret-env) SECRET_ENVS+=("$2"); shift 2 ;;
+    --dump-info) DUMP_INFO=(--dump-info "$2"); shift 2 ;;
     --) shift; break ;;
     *) echo "backup-stream: unknown argument $1" >&2; exit 2 ;;
   esac
 done
 if [ -z "${TOOL}" ] || [ -z "${SOURCE}" ] || [ "$#" -eq 0 ]; then
-  echo "usage: backup-stream --tool NAME --source HOST [--secret-env VAR]... -- <dump command>" >&2
+  echo "usage: backup-stream --tool NAME --source HOST [--secret-env VAR]... [--dump-info FILE] -- <dump command>" >&2
   exit 2
 fi
 read -r DUMP_PREFIX DUMP_SUFFIX <<< "$(python3 -c 'import sys; sys.path.insert(0, "/usr/local/lib/dbbackup"); from dbbackup import engine; e = engine.current(); print(e.dump_prefix, e.dump_suffix)')"
@@ -173,6 +176,7 @@ backup-finalize \
   --timestamp "${STARTED_AT}" \
   --source "${SOURCE}" \
   --dump-exit "${rc[0]}" \
+  "${DUMP_INFO[@]}" \
 || { echo "Backup FAILED: no manifest written; ${KEY} is not a backup" >&2; exit 1; }
 
 echo "Backup completed successfully"

@@ -106,5 +106,29 @@ class TestCompareStored(unittest.TestCase):
         self.assertNotEqual(v.compare_stored("minio", self.digest, {"size": 11}), [])
 
 
+class TestDumpInfo(unittest.TestCase):
+    """`dumpInfo` is for engines that record something about the dump's content."""
+
+    STORED = {"size": 1}
+
+    def manifest(self, digest, **more):
+        return v.build_manifest(dump="d", timestamp="t", finished_at="f", source="s", provider="volume",
+                                digest=digest, stored=self.STORED, dump_exit=0, image=None, **more)
+
+    def test_sql_engines_have_none(self):
+        digest = run(gzip.compress(dump_bytes()))
+        self.assertNotIn("dumpInfo", digest)
+        self.assertNotIn("dumpInfo", self.manifest(digest))
+
+    def test_given_info_is_recorded(self):
+        digest = run(gzip.compress(dump_bytes()))
+        self.assertEqual(self.manifest(digest, dump_info={"keys": 3})["dumpInfo"], {"keys": 3})
+        self.assertNotIn("dumpInfo", self.manifest(digest, dump_info={}))
+
+    def test_head_check_is_per_engine(self):
+        self.assertEqual(sorted(v.HEAD_CHECKS), ["redis"])
+        self.assertEqual(sorted(v.END_MARKERS), ["mongo", "mysql", "postgres", "redis"])
+
+
 if __name__ == "__main__":
     unittest.main()
